@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """
 SUSE Multi-Linux Manager (MLM) CVE Patch Query Tool
-Reads CVEs and GHSA IDs from 'cve.txt' (or prompts for a file) and asks for optional RPM(s).
+Reads CVEs and GHSA IDs from 'cve.txt' (or prompts for a file), lets you select
+which predefined distribution(s) to audit (or 'all'), and asks for optional RPM(s).
+Automatically saves the tabular audit results to /tmp/<filename>_<YYYYMMDD>.csv.
 
 - GHSA-xxxx-xxxx-xxxx entries -> automatically resolved to CVE ID(s) via api.osv.dev
 - RPM(s) entered  -> checks whether the matching packages carry an erratum that
-                       fixes each CVE, per distribution (FIXED / NOT AFFECTED / MISSING / PKG NOT FOUND).
-- RPM left blank  -> channel mode: groups target channels per distribution,
+                       fixes each CVE, per selected distribution
+                       (FIXED / RELEASED (POOL) / NOT AFFECTED / MISSING / PKG NOT FOUND).
+- RPM left blank  -> channel mode: groups target channels per selected distribution,
                        deduplicates entries, and reports missing CVE patches with
-                       Issue & Release Dates (checking suse.com/security/cve for Not Affected status).
+                       Issue & Release Dates (checking suse.com/security/cve for
+                       Not Affected / Pool Released status).
 """
 
+import csv
+from datetime import datetime
 import getpass
 from html.parser import HTMLParser
 import json
@@ -28,8 +34,9 @@ MLM_SERVER = "mcl-suma"
 API_URL = f"https://{MLM_SERVER}/rpc/api"
 SUSE_CVE_BASE_URL = "https://www.suse.com/security/cve"
 OSV_API_BASE_URL = "https://api.osv.dev/v1/vulns"
+OUTPUT_DIR = "/tmp"
 
-# Distribution to Channel Mapping
+# Distribution to Channel Mapping (static list used directly without querying MLM repo tree)
 DISTRO_CHANNELS = {
     "SLES4SAP15 SP7": [
         "managertools-sle15-updates-x86_64-sap-sp7",
@@ -51,57 +58,48 @@ DISTRO_CHANNELS = {
         "sle-module-web-scripting15-sp5-updates-x86_64-sap",
         "sle-module-basesystem15-sp5-updates-x86_64-sap",
     ],
-    # "SLES 15 SP7": [
-    #     "managertools-sle15-updates-x86_64-sp7",
-    #     "sle-module-basesystem15-sp7-updates-x86_64",
-    # ],
-    # "SLES 15 SP5": [
-    #     "managertools-sle15-updates-x86_64-sp5",
-    #     "sle-module-basesystem15-sp5-updates-x86_64",
-    # ],
-    # "MLS 7 / RES 7": [
-    #     "res-7-ltss-updates-x86_64",
-    #     "managertools-el7-updates-x86_64-lbt7",
-    # ],
-    # "MLS 8 / RES 8": [
-    #     "res-8-updates-x86_64",
-    #     "res-cb-8-updates-x86_64",
-    #     "res-as-8-updates-x86_64",
-    #     "managertools-el8-updates-x86_64",
-    # ],
-    # "MLS 9 / SLL 9": [
-    #     "sll-as-9-updates-x86_64",
-    #     "sll-9-updates-x86_64",
-    #     "managertools-el9-updates-x86_64",
-    #     "sll-cb-9-updates-x86_64",
-    # ],
+    "SLES 15 SP7": [
+        "managertools-sle15-updates-x86_64-sp7",
+        "sle-module-basesystem15-sp7-updates-x86_64",
+    ],
+    "SLES 15 SP5": [
+        "managertools-sle15-updates-x86_64-sp5",
+        "sle-module-basesystem15-sp5-updates-x86_64",
+    ],
+    "MLS 7 / RES 7": [
+        "res-7-ltss-updates-x86_64",
+        "managertools-el7-updates-x86_64-lbt7",
+    ],
+    "MLS 8 / RES 8": [
+        "res-8-updates-x86_64",
+        "res-cb-8-updates-x86_64",
+        "res-as-8-updates-x86_64",
+        "managertools-el8-updates-x86_64",
+    ],
+    "MLS 9 / SLL 9": [
+        "sll-as-9-updates-x86_64",
+        "sll-9-updates-x86_64",
+        "managertools-el9-updates-x86_64",
+        "sll-cb-9-updates-x86_64",
+    ],
 }
 
-# Maps DISTRO_CHANNELS keys to product substrings found on https://www.suse.com/security/cve/<CVE>.html
+# Maps DISTRO_CHANNELS keys to product substrings on https://www.suse.com/security/cve/<CVE>.html
+# Ordered from most specific to general so exact product rows take precedence.
 DISTRO_SUSE_PRODUCTS = {
     "SLES4SAP15 SP7": [
         "SUSE Linux Enterprise Server for SAP Applications 15 SP7",
         "SUSE Linux Enterprise Server 15 SP7",
-        "Basesystem 15 SP7",
-        "Server Applications 15 SP7",
-        "Public Cloud 15 SP7",
-        "Containers 15 SP7",
     ],
     "SLES4SAP15 SP5": [
         "SUSE Linux Enterprise Server for SAP Applications 15 SP5",
         "SUSE Linux Enterprise Server 15 SP5",
-        "Basesystem 15 SP5",
-        "Server Applications 15 SP5",
-        "Public Cloud 15 SP5",
-        "Containers 15 SP5",
     ],
     "SLES 15 SP7": [
         "SUSE Linux Enterprise Server 15 SP7",
-        "Basesystem 15 SP7",
     ],
     "SLES 15 SP5": [
         "SUSE Linux Enterprise Server 15 SP5",
-        "Basesystem 15 SP5",
     ],
     "MLS 7 / RES 7": [
         "SUSE Linux Enterprise Server with Expanded Support 7",
@@ -134,6 +132,31 @@ def compact_list(items, limit=6):
         return ", ".join(items)
     shown = ", ".join(items[:limit])
     return f"{shown} (+{len(items) - limit} more)"
+
+
+def build_csv_path(input_filename):
+    """Builds /tmp/<input_basename>_<YYYYMMDD>.csv from the input CVE filename."""
+    base_name = os.path.splitext(os.path.basename(input_filename))[0] or "cve"
+    date_str = datetime.now().strftime("%Y%m%d")
+    return os.path.join(OUTPUT_DIR, f"{base_name}_{date_str}.csv")
+
+
+def export_csv(csv_path, headers, rows):
+    """Writes tabular audit results to a CSV file."""
+    try:
+        os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+            for row in rows:
+                cleaned = [
+                    " ".join(str(cell).splitlines()) if cell is not None else ""
+                    for cell in row
+                ]
+                writer.writerow(cleaned)
+        log(f"[+] CSV report saved to: {csv_path}")
+    except Exception as e:
+        log(f"[-] Failed to write CSV report to '{csv_path}': {e}")
 
 
 # --------------------------------------------------------------------------- #
@@ -203,7 +226,6 @@ class _TableParser(HTMLParser):
             self.is_header_cell = tag == "th"
             self.current_cell = []
         elif self.in_cell:
-            # Prevent adjacent <a> or <br> tags from concatenating without whitespace
             self.current_cell.append(" ")
 
     def handle_endtag(self, tag):
@@ -358,16 +380,25 @@ class SuseCveTracker:
         if rpm_query:
             pkg_prefix = re.split(r"-\d", rpm_query, maxsplit=1)[0].lower()
 
+        # Match product patterns in priority order (e.g., SAP product before generic SLES)
         matched_entries = []
-        for entry in data["entries"]:
-            prod_l = entry["product"].lower()
-            if not any(pat in prod_l for pat in product_patterns):
-                continue
-            if pkg_prefix:
-                pkg_l = entry["package"].lower()
-                if not (pkg_l == pkg_prefix or pkg_l.startswith(pkg_prefix)):
+        for pat in product_patterns:
+            tier_matches = []
+            for entry in data["entries"]:
+                prod_l = entry["product"].lower()
+                # Skip LTSS rows unless the pattern itself asks for LTSS
+                if "ltss" in prod_l and "ltss" not in pat:
                     continue
-            matched_entries.append(entry)
+                if pat not in prod_l:
+                    continue
+                if pkg_prefix:
+                    pkg_l = entry["package"].lower()
+                    if not (pkg_l == pkg_prefix or pkg_l.startswith(pkg_prefix)):
+                        continue
+                tier_matches.append(entry)
+            if tier_matches:
+                matched_entries = tier_matches
+                break
 
         if not matched_entries:
             overall_note = f" (Overall: {data['overall']})" if data["overall"] else ""
@@ -397,6 +428,16 @@ class SuseCveTracker:
         pkg_str = compact_list(active_pkgs, limit=6)
         adv_str = compact_list(advisories, limit=4)
 
+        # If every actionable row is 'Released' with no separate post-GA patch advisory,
+        # the fix shipped in the base Pool / GA release media.
+        if {s.lower() for s in active_states} == {"released"} and not advisories:
+            msg = f"Fixed in Pool / GA release ({pkg_str})"
+            return {
+                "code": "RELEASED (POOL)",
+                "short": msg,
+                "detail_lines": [msg],
+            }
+
         short_summary = f"SUSE State: {state_str} | Pkgs: {pkg_str}"
         if advisories:
             short_summary += f" | Patches: {adv_str}"
@@ -419,7 +460,8 @@ class SuseCveTracker:
 # Input helpers
 # --------------------------------------------------------------------------- #
 def load_cves():
-    """Checks for default 'cve.txt' first; if missing, prompts the user for a filename."""
+    """Checks for default 'cve.txt' first; if missing, prompts the user for a filename.
+    Returns (unique_cves, unresolved_ghsas, input_filename)."""
     default_filename = "cve.txt"
 
     if os.path.exists(default_filename):
@@ -469,7 +511,74 @@ def load_cves():
         sys.exit(1)
 
     log(f"[+] Total unique CVE(s) queued for audit: {len(unique_cves)}")
-    return unique_cves, unresolved_ghsas
+    return unique_cves, unresolved_ghsas, filename
+
+
+def prompt_distributions():
+    """Prompts the user to select which distribution(s) from DISTRO_CHANNELS to check, or 'all'."""
+    distro_names = list(DISTRO_CHANNELS.keys())
+
+    print("\nSelect product(s) / distribution(s) to check:")
+    print("  0. All distributions (default)")
+    for idx, name in enumerate(distro_names, start=1):
+        ch_count = len(DISTRO_CHANNELS[name])
+        print(f"  {idx}. {name} ({ch_count} channel(s))")
+
+    while True:
+        raw = input("\nEnter number(s) or name(s) comma-separated [default = all]: ").strip()
+
+        if not raw or raw.lower() in ("0", "all", "*"):
+            return dict(DISTRO_CHANNELS)
+
+        selected = {}
+        invalid_tokens = []
+
+        for token in raw.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+
+            if tok.lower() in ("0", "all", "*"):
+                return dict(DISTRO_CHANNELS)
+
+            if tok.isdigit():
+                num = int(tok)
+                if 1 <= num <= len(distro_names):
+                    name = distro_names[num - 1]
+                    selected[name] = DISTRO_CHANNELS[name]
+                else:
+                    invalid_tokens.append(tok)
+                continue
+
+            norm_tok = re.sub(r"\s+", " ", tok.lower())
+            exact_matches = [d for d in distro_names if d.lower() == norm_tok]
+            if exact_matches:
+                for name in exact_matches:
+                    selected[name] = DISTRO_CHANNELS[name]
+                continue
+
+            partial_matches = [d for d in distro_names if norm_tok in d.lower()]
+            if len(partial_matches) == 1:
+                name = partial_matches[0]
+                selected[name] = DISTRO_CHANNELS[name]
+            elif len(partial_matches) > 1:
+                print(
+                    f"[!] Ambiguous input '{tok}' matches multiple products: "
+                    f"{', '.join(partial_matches)}. Please be more specific."
+                )
+                invalid_tokens.append(tok)
+            else:
+                invalid_tokens.append(tok)
+
+        if invalid_tokens:
+            print(
+                f"[-] Unrecognized selection: {', '.join(invalid_tokens)}. "
+                f"Choose numbers 0-{len(distro_names)} or product names."
+            )
+            continue
+
+        if selected:
+            return selected
 
 
 def prompt_rpms():
@@ -578,13 +687,13 @@ def print_overview_table(overview, distros):
                     if fixed:
                         cell += ["Fixed:"] + wrap_items(fixed)
                     if not_affected:
-                        cell += ["Not affected:"] + wrap_items(not_affected)
+                        cell += ["Not affected / Pool:"] + wrap_items(not_affected)
                 else:
                     cell = [f"[!] {ok_count}/{total} CLEAR ({len(missing)} MISSING)"]
                     if fixed:
                         cell += ["Fixed:"] + wrap_items(fixed)
                     if not_affected:
-                        cell += ["Not affected:"] + wrap_items(not_affected)
+                        cell += ["Not affected / Pool:"] + wrap_items(not_affected)
                     cell += ["NOT fixed:"] + wrap_items(missing)
             row.append(cell)
         body.append(row)
@@ -621,13 +730,15 @@ def print_unresolved_ghsas(unresolved_ghsas):
 # --------------------------------------------------------------------------- #
 # Mode 1: channel-based CVE check (no RPM specified)
 # --------------------------------------------------------------------------- #
-def run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas):
+def run_channel_mode(
+    client, session, cve_list, active_distros, suse_tracker, unresolved_ghsas, csv_path
+):
     table_rows = []
     missing_report = []
     not_affected_report = []
     total_cves = len(cve_list)
 
-    log(f"[+] Querying MLM for {total_cves} CVE(s) and analyzing distribution status...\n")
+    log(f"\n[+] Querying MLM for {total_cves} CVE(s) and analyzing distribution status...\n")
 
     for idx, cve in enumerate(cve_list, start=1):
         log(f"[{idx}/{total_cves}] Checking {cve} in MLM errata...")
@@ -689,7 +800,7 @@ def run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas):
             else:
                 log("    -> No errata found in MLM; will verify status on suse.com...")
 
-            for distro_name, channel_list in DISTRO_CHANNELS.items():
+            for distro_name, channel_list in active_distros.items():
                 distro_found = False
                 deduped_advisories = {}
 
@@ -734,7 +845,7 @@ def run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas):
                         "N/A",
                         res["short"],
                     ])
-                    if res["code"] in ("NOT AFFECTED", "NOT IN SUSE DB"):
+                    if res["code"] in ("NOT AFFECTED", "NOT IN SUSE DB", "RELEASED (POOL)"):
                         not_affected_report.append((cve, distro_name, res["short"]))
                     else:
                         missing_report.append((cve, distro_name, res["detail_lines"]))
@@ -743,25 +854,23 @@ def run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas):
             log(f"    -> [!] Error checking {cve}: {err}")
             table_rows.append([cve, "ALL", "ERROR", "N/A", "N/A", "N/A", str(err)])
 
-    print_table(
-        table_rows,
-        [
-            "CVE",
-            "Distribution",
-            "Advisory / Status",
-            "Issue Date",
-            "Release Date",
-            "Channel(s)",
-            "Status / Synopsis",
-        ],
-        group_by_col=0,
-    )
+    headers = [
+        "CVE",
+        "Distribution",
+        "Advisory / Status",
+        "Issue Date",
+        "Release Date",
+        "Channel(s)",
+        "Status / Synopsis",
+    ]
+    print_table(table_rows, headers, group_by_col=0)
+    export_csv(csv_path, headers, table_rows)
 
     print_unresolved_ghsas(unresolved_ghsas)
 
     if not_affected_report:
         print("\n" + "=" * 75)
-        print(" NOT AFFECTED / UNRELATED SUMMARY (via suse.com/security/cve)")
+        print(" NOT AFFECTED / FIXED IN POOL SUMMARY (via suse.com/security/cve)")
         print("=" * 75)
         for cve, distro, msg in not_affected_report:
             print(f" [-] {cve:<16} | {distro:<16} | {msg}")
@@ -781,7 +890,16 @@ def run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas):
 # --------------------------------------------------------------------------- #
 # Mode 2: RPM-based CVE check
 # --------------------------------------------------------------------------- #
-def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolved_ghsas):
+def run_rpm_mode(
+    client,
+    session,
+    cve_list,
+    rpm_queries,
+    active_distros,
+    suse_tracker,
+    unresolved_ghsas,
+    csv_path,
+):
     table_rows = []
     problems = []
     not_affected_list = []
@@ -792,14 +910,14 @@ def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolve
     cve_cache = {}
     total_cves = len(cve_list)
 
-    log("[+] Querying MLM and analyzing RPM coverage...\n")
+    log("\n[+] Querying MLM and analyzing RPM coverage...\n")
 
     for rpm_query in rpm_queries:
         needle = rpm_query.lower()
         overview[rpm_query] = {}
         log(f"[*] Scanning channels for RPM query '{rpm_query}'...")
 
-        for distro_name, channel_list in DISTRO_CHANNELS.items():
+        for distro_name, channel_list in active_distros.items():
             matched = {}
             for ch_label in channel_list:
                 if ch_label not in channel_pkg_cache:
@@ -906,7 +1024,7 @@ def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolve
                         "N/A", "N/A", "N/A", "N/A", "N/A",
                         res["short"],
                     ])
-                    if res["code"] in ("NOT AFFECTED", "NOT IN SUSE DB"):
+                    if res["code"] in ("NOT AFFECTED", "NOT IN SUSE DB", "RELEASED (POOL)"):
                         not_affected_cves.append(cve)
                         not_affected_list.append((cve, distro_name, rpm_query, res["short"]))
                     else:
@@ -920,28 +1038,26 @@ def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolve
                 "missing": missing_cves,
             }
 
-    print_table(
-        table_rows,
-        [
-            "CVE",
-            "Distribution",
-            "RPM Query",
-            "Status",
-            "Package",
-            "Advisory",
-            "Issue Date",
-            "Release Date",
-            "Channel(s)",
-            "Synopsis",
-        ],
-        group_by_col=0,
-    )
+    headers = [
+        "CVE",
+        "Distribution",
+        "RPM Query",
+        "Status",
+        "Package",
+        "Advisory",
+        "Issue Date",
+        "Release Date",
+        "Channel(s)",
+        "Synopsis",
+    ]
+    print_table(table_rows, headers, group_by_col=0)
+    export_csv(csv_path, headers, table_rows)
 
     print_unresolved_ghsas(unresolved_ghsas)
 
     if not_affected_list:
         print("\n" + "=" * 75)
-        print(" NOT AFFECTED / UNRELATED SUMMARY (via suse.com/security/cve)")
+        print(" NOT AFFECTED / FIXED IN POOL SUMMARY (via suse.com/security/cve)")
         print("=" * 75)
         for cve, distro, rpm, msg in not_affected_list:
             print(f" [-] {cve:<16} | {distro:<16} | {rpm} -> {msg}")
@@ -963,21 +1079,26 @@ def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolve
     print("\n" + "=" * 75)
     print(" OVERVIEW: WHAT IS FIXED WHERE (RPM x DISTRIBUTION)")
     print("=" * 75)
-    print_overview_table(overview, list(DISTRO_CHANNELS.keys()))
+    print_overview_table(overview, list(active_distros.keys()))
 
 
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
 def main():
-    cve_list, unresolved_ghsas = load_cves()
+    cve_list, unresolved_ghsas, input_filename = load_cves()
+    csv_path = build_csv_path(input_filename)
+    log(f"[+] Default CSV output path: {csv_path}")
+
     if not cve_list:
         print_unresolved_ghsas(unresolved_ghsas)
         log("\n[-] No CVEs to check against MLM.")
         sys.exit(0)
 
-    rpm_queries = prompt_rpms()
+    active_distros = prompt_distributions()
+    log(f"[+] Target distribution(s): {', '.join(active_distros.keys())}")
 
+    rpm_queries = prompt_rpms()
     if rpm_queries:
         log(f"\n[+] RPM mode: checking against {', '.join(rpm_queries)}")
     else:
@@ -1000,9 +1121,26 @@ def main():
 
     try:
         if rpm_queries:
-            run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolved_ghsas)
+            run_rpm_mode(
+                client,
+                session,
+                cve_list,
+                rpm_queries,
+                active_distros,
+                suse_tracker,
+                unresolved_ghsas,
+                csv_path,
+            )
         else:
-            run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas)
+            run_channel_mode(
+                client,
+                session,
+                cve_list,
+                active_distros,
+                suse_tracker,
+                unresolved_ghsas,
+                csv_path,
+            )
     finally:
         try:
             client.auth.logout(session)
