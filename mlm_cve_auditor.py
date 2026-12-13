@@ -18,6 +18,7 @@ import os
 import re
 import ssl
 import sys
+import textwrap
 import urllib.error
 import urllib.request
 import xmlrpc.client
@@ -83,12 +84,16 @@ DISTRO_SUSE_PRODUCTS = {
         "SUSE Linux Enterprise Server 15 SP7",
         "Basesystem 15 SP7",
         "Server Applications 15 SP7",
+        "Public Cloud 15 SP7",
+        "Containers 15 SP7",
     ],
     "SLES4SAP15 SP5": [
         "SUSE Linux Enterprise Server for SAP Applications 15 SP5",
         "SUSE Linux Enterprise Server 15 SP5",
         "Basesystem 15 SP5",
         "Server Applications 15 SP5",
+        "Public Cloud 15 SP5",
+        "Containers 15 SP5",
     ],
     "SLES 15 SP7": [
         "SUSE Linux Enterprise Server 15 SP7",
@@ -120,13 +125,23 @@ def log(msg):
     print(msg, flush=True)
 
 
+def compact_list(items, limit=6):
+    """Formats a sorted list cleanly and truncates with '+N more' if long."""
+    items = sorted(set(items))
+    if not items:
+        return "None"
+    if len(items) <= limit:
+        return ", ".join(items)
+    shown = ", ".join(items[:limit])
+    return f"{shown} (+{len(items) - limit} more)"
+
+
 # --------------------------------------------------------------------------- #
 # GHSA -> CVE Resolver (via OSV API + GitHub Advisory fallback)
 # --------------------------------------------------------------------------- #
 def resolve_ghsa_to_cves(ghsa_id):
     """Resolves a GHSA-xxxx-xxxx-xxxx identifier to a list of CVE IDs."""
     ghsa_id = ghsa_id.lower()
-    # OSV expects lowercase 'ghsa-' prefix with original case or lowercase ID
     osv_url = f"{OSV_API_BASE_URL}/GHSA-{ghsa_id[5:]}"
     req = urllib.request.Request(
         osv_url, headers={"User-Agent": "Mozilla/5.0 (mlm-cve-auditor)"}
@@ -146,7 +161,6 @@ def resolve_ghsa_to_cves(ghsa_id):
     except Exception:
         pass
 
-    # Fallback: scrape GitHub Advisory HTML page for CVE references
     gh_url = f"https://github.com/advisories/GHSA-{ghsa_id[5:]}"
     req = urllib.request.Request(
         gh_url, headers={"User-Agent": "Mozilla/5.0 (mlm-cve-auditor)"}
@@ -164,33 +178,49 @@ def resolve_ghsa_to_cves(ghsa_id):
 # SUSE Security CVE Web Scraper (stdlib only)
 # --------------------------------------------------------------------------- #
 class _TableParser(HTMLParser):
-    """Extracts all HTML <tr> rows as lists of cell text strings."""
+    """Extracts HTML tables as rows of cell text while tracking <th> headers."""
 
     def __init__(self):
         super().__init__()
+        self.in_table = False
         self.in_row = False
         self.in_cell = False
-        self.rows = []
+        self.is_header_cell = False
+        self.tables = []
+        self.current_table = []
         self.current_row = []
         self.current_cell = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "tr":
+        if tag == "table":
+            self.in_table = True
+            self.current_table = []
+        elif tag == "tr" and self.in_table:
             self.in_row = True
             self.current_row = []
         elif tag in ("td", "th") and self.in_row:
             self.in_cell = True
+            self.is_header_cell = tag == "th"
             self.current_cell = []
+        elif self.in_cell:
+            # Prevent adjacent <a> or <br> tags from concatenating without whitespace
+            self.current_cell.append(" ")
 
     def handle_endtag(self, tag):
         if tag in ("td", "th") and self.in_cell:
             text = " ".join("".join(self.current_cell).split())
-            self.current_row.append(text)
+            self.current_row.append((text, self.is_header_cell))
             self.in_cell = False
         elif tag == "tr" and self.in_row:
             if self.current_row:
-                self.rows.append(self.current_row)
+                self.current_table.append(self.current_row)
             self.in_row = False
+        elif tag == "table" and self.in_table:
+            if self.current_table:
+                self.tables.append(self.current_table)
+            self.in_table = False
+        elif self.in_cell:
+            self.current_cell.append(" ")
 
     def handle_data(self, data):
         if self.in_cell:
@@ -199,6 +229,10 @@ class _TableParser(HTMLParser):
 
 class SuseCveTracker:
     """Fetches and caches CVE status tables from https://www.suse.com/security/cve/."""
+
+    ADVISORY_RE = re.compile(
+        r"\bSUSE-(?:SU|RU|OU|SLE-[A-Za-z0-9_-]+)-\d{4}:\d+(?:-\d+)?|\bSUSE-SLE-[A-Za-z0-9_-]+-\d{4}-\d+"
+    )
 
     def __init__(self):
         self.cache = {}
@@ -221,7 +255,7 @@ class SuseCveTracker:
             if e.code == 404:
                 result = {
                     "found": False,
-                    "overall": "Not listed in SUSE CVE DB (unrelated software)",
+                    "overall": "Not in SUSE CVE DB (unrelated software)",
                     "entries": [],
                 }
             else:
@@ -247,29 +281,74 @@ class SuseCveTracker:
         overall = (
             " ".join(overall_match.group(1).split())
             if overall_match
-            else "Unknown"
+            else ""
         )
 
         parser = _TableParser()
         parser.feed(html)
 
         entries = []
-        for row in parser.rows:
-            if len(row) >= 3:
-                prod, pkg, state = row[0], row[1], row[2]
-                if prod.lower() == "product" and pkg.lower() == "package":
+        for table in parser.tables:
+            col_map = {"product": 0, "package": 1, "state": 2, "patch": 3}
+            start_idx = 0
+            if table and any(is_th for _, is_th in table[0]):
+                headers = [txt.lower() for txt, _ in table[0]]
+                for i, h in enumerate(headers):
+                    if "product" in h:
+                        col_map["product"] = i
+                    elif "package" in h or "binary" in h:
+                        col_map["package"] = i
+                    elif "state" in h or "status" in h:
+                        col_map["state"] = i
+                    elif "patch" in h or "advis" in h:
+                        col_map["patch"] = i
+                start_idx = 1
+
+            for row in table[start_idx:]:
+                cells = [txt for txt, _ in row]
+                if len(cells) < 3:
                     continue
-                entries.append({"product": prod, "package": pkg, "state": state})
+
+                prod = cells[col_map["product"]] if col_map["product"] < len(cells) else ""
+                pkg_raw = cells[col_map["package"]] if col_map["package"] < len(cells) else ""
+                state_raw = cells[col_map["state"]] if col_map["state"] < len(cells) else ""
+                patch_raw = cells[col_map["patch"]] if col_map["patch"] < len(cells) else ""
+
+                if prod.lower() == "product" and pkg_raw.lower() == "package":
+                    continue
+
+                advisories = self.ADVISORY_RE.findall(f"{state_raw} {patch_raw}")
+                clean_state = re.split(
+                    r"\bPatchnames\s*:", state_raw, flags=re.IGNORECASE
+                )[0].strip()
+                if not clean_state:
+                    clean_state = "Released" if advisories else "Affected"
+
+                base_pkg = re.split(
+                    r"\s*(?:>=|<=|=|<|>)\s*", pkg_raw, maxsplit=1
+                )[0].strip()
+
+                entries.append({
+                    "product": prod,
+                    "package": base_pkg,
+                    "package_full": pkg_raw,
+                    "state": clean_state,
+                    "advisories": advisories,
+                })
 
         result = {"found": True, "overall": overall, "entries": entries}
         self.cache[cve] = result
         return result
 
     def check_distro(self, cve, distro_name, rpm_query=None):
-        """Returns (status_code, detail_message) for a CVE + distribution (and optional RPM)."""
+        """Returns a structured dict describing SUSE's status for a CVE + distribution."""
         data = self.fetch(cve)
         if not data["found"]:
-            return ("NOT IN SUSE DB", data["overall"])
+            return {
+                "code": "NOT IN SUSE DB",
+                "short": data["overall"],
+                "detail_lines": [data["overall"]],
+            }
 
         product_patterns = [
             p.lower() for p in DISTRO_SUSE_PRODUCTS.get(distro_name, [distro_name])
@@ -291,39 +370,56 @@ class SuseCveTracker:
             matched_entries.append(entry)
 
         if not matched_entries:
+            overall_note = f" (Overall: {data['overall']})" if data["overall"] else ""
             if rpm_query:
-                return (
-                    "NOT AFFECTED",
-                    f"Package '{rpm_query}' not listed as affected for {distro_name} on suse.com (Overall: {data['overall']})",
-                )
-            return (
-                "MISSING",
-                f"No product match on suse.com for {distro_name} (Overall: {data['overall']})",
-            )
+                msg = f"Not affected / '{rpm_query}' not listed for {distro_name}{overall_note}"
+                return {"code": "NOT AFFECTED", "short": msg, "detail_lines": [msg]}
+            msg = f"No product match on suse.com for {distro_name}{overall_note}"
+            return {"code": "MISSING", "short": msg, "detail_lines": [msg]}
 
-        states = {e["state"] for e in matched_entries}
-        states_lower = {s.lower() for s in states}
-        pkgs = sorted({e["package"] for e in matched_entries})
+        states_lower = {e["state"].lower() for e in matched_entries}
 
         if states_lower == {"not affected"}:
-            return (
-                "NOT AFFECTED",
-                f"SUSE CVE DB: Not affected ({', '.join(pkgs)})",
-            )
+            pkgs = compact_list([e["package"] for e in matched_entries], limit=5)
+            msg = f"Not affected ({pkgs})"
+            return {"code": "NOT AFFECTED", "short": msg, "detail_lines": [msg]}
 
-        state_summary = ", ".join(sorted(states))
-        return (
-            "MISSING",
-            f"Patch Missing in MLM | SUSE CVE DB: {state_summary} ({', '.join(pkgs)})",
-        )
+        actionable_entries = [
+            e for e in matched_entries if e["state"].lower() != "not affected"
+        ]
+        active_states = sorted({e["state"] for e in actionable_entries})
+        active_pkgs = sorted({e["package"] for e in actionable_entries if e["package"]})
+        advisories = sorted({
+            adv for e in actionable_entries for adv in e["advisories"]
+        })
+
+        state_str = ", ".join(active_states)
+        pkg_str = compact_list(active_pkgs, limit=6)
+        adv_str = compact_list(advisories, limit=4)
+
+        short_summary = f"SUSE State: {state_str} | Pkgs: {pkg_str}"
+        if advisories:
+            short_summary += f" | Patches: {adv_str}"
+
+        detail_lines = [
+            f"SUSE State : {state_str}",
+            f"Packages   : {pkg_str}",
+        ]
+        if advisories:
+            detail_lines.append(f"Advisories : {adv_str}")
+
+        return {
+            "code": "MISSING",
+            "short": short_summary,
+            "detail_lines": detail_lines,
+        }
 
 
 # --------------------------------------------------------------------------- #
 # Input helpers
 # --------------------------------------------------------------------------- #
 def load_cves():
-    """Checks for default 'cve.txt' first; if missing, prompts the user for a filename.
-    Extracts CVE IDs and resolves any GHSA-xxxx-xxxx-xxxx entries to their mapped CVEs."""
+    """Checks for default 'cve.txt' first; if missing, prompts the user for a filename."""
     default_filename = "cve.txt"
 
     if os.path.exists(default_filename):
@@ -404,24 +500,49 @@ def fmt(value):
     return str(value)
 
 
-def print_table(rows, headers):
-    """Prints a formatted ASCII table."""
+def print_table(rows, headers, max_col_width=65, group_by_col=0):
+    """Prints a formatted ASCII table, drawing horizontal separators strictly between CVE groups."""
     if not rows:
         print("No records found.")
         return
 
+    wrapped_rows = []
     col_widths = [len(h) for h in headers]
+
     for row in rows:
+        group_key = str(row[group_by_col]) if group_by_col is not None else None
+        cell_lines_list = []
         for i, val in enumerate(row):
-            col_widths[i] = max(col_widths[i], len(str(val)))
+            text = str(val)
+            if len(text) > max_col_width and i >= len(headers) - 2:
+                lines = textwrap.wrap(text, width=max_col_width) or [text]
+            else:
+                lines = [text]
+            cell_lines_list.append(lines)
+            for line in lines:
+                col_widths[i] = max(col_widths[i], len(line))
+        wrapped_rows.append((group_key, cell_lines_list))
 
     row_format = " | ".join([f"{{:<{w}}}" for w in col_widths])
     separator = "-+-".join(["-" * w for w in col_widths])
 
     print("\n" + row_format.format(*headers))
     print(separator)
-    for row in rows:
-        print(row_format.format(*row))
+
+    prev_group = None
+    for idx, (group_key, cell_lines_list) in enumerate(wrapped_rows):
+        if idx > 0 and group_key != prev_group:
+            print(separator)
+        prev_group = group_key
+
+        height = max(len(c) for c in cell_lines_list)
+        for line_idx in range(height):
+            print(
+                row_format.format(
+                    *[c[line_idx] if line_idx < len(c) else "" for c in cell_lines_list]
+                )
+            )
+    print(separator)
 
 
 def wrap_items(items, per_line=2, indent="  "):
@@ -602,21 +723,21 @@ def run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas):
                         ])
                 else:
                     log(f"    -> [{distro_name}] Not in MLM channels; checking suse.com CVE database...")
-                    status_code, detail_msg = suse_tracker.check_distro(cve, distro_name)
-                    log(f"    -> [{distro_name}] {status_code}: {detail_msg}")
+                    res = suse_tracker.check_distro(cve, distro_name)
+                    log(f"    -> [{distro_name}] {res['code']}: {res['short']}")
                     table_rows.append([
                         cve,
                         distro_name,
-                        status_code,
+                        res["code"],
                         "N/A",
                         "N/A",
                         "N/A",
-                        detail_msg,
+                        res["short"],
                     ])
-                    if status_code in ("NOT AFFECTED", "NOT IN SUSE DB"):
-                        not_affected_report.append((cve, distro_name, detail_msg))
+                    if res["code"] in ("NOT AFFECTED", "NOT IN SUSE DB"):
+                        not_affected_report.append((cve, distro_name, res["short"]))
                     else:
-                        missing_report.append((cve, distro_name, detail_msg))
+                        missing_report.append((cve, distro_name, res["detail_lines"]))
 
         except Exception as err:
             log(f"    -> [!] Error checking {cve}: {err}")
@@ -633,6 +754,7 @@ def run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas):
             "Channel(s)",
             "Status / Synopsis",
         ],
+        group_by_col=0,
     )
 
     print_unresolved_ghsas(unresolved_ghsas)
@@ -642,14 +764,16 @@ def run_channel_mode(client, session, cve_list, suse_tracker, unresolved_ghsas):
         print(" NOT AFFECTED / UNRELATED SUMMARY (via suse.com/security/cve)")
         print("=" * 75)
         for cve, distro, msg in not_affected_report:
-            print(f" [-] {cve} ({distro}): {msg}")
+            print(f" [-] {cve:<16} | {distro:<16} | {msg}")
 
     print("\n" + "=" * 75)
     print(" MISSING PATCH SUMMARY")
     print("=" * 75)
     if missing_report:
-        for cve, distro, msg in missing_report:
-            print(f" [!] {cve} is MISSING from {distro} -> {msg}")
+        for cve, distro, detail_lines in missing_report:
+            print(f"\n [!] {cve} ({distro}) — Patch Missing in MLM")
+            for line in detail_lines:
+                print(f"       {line}")
     else:
         print(" [+] All applicable CVEs have matching patches in all target distributions!")
 
@@ -701,12 +825,12 @@ def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolve
             if not matched:
                 log(f"    -> [{distro_name}] No package matching '{rpm_query}' found.")
                 for cve in cve_list:
+                    msg = f"No package matching '{rpm_query}'"
                     table_rows.append([
                         cve, distro_name, rpm_query, "PKG NOT FOUND",
-                        "N/A", "N/A", "N/A", "N/A", "N/A",
-                        f"No package matching '{rpm_query}'",
+                        "N/A", "N/A", "N/A", "N/A", "N/A", msg,
                     ])
-                    problems.append((cve, distro_name, rpm_query, "PKG NOT FOUND", ""))
+                    problems.append((cve, distro_name, rpm_query, "PKG NOT FOUND", [msg]))
                 overview[rpm_query][distro_name] = {
                     "status": "PKG NOT FOUND",
                     "fixed": [],
@@ -775,21 +899,19 @@ def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolve
                         ])
                 else:
                     log(f"    [{idx}/{total_cves}] {cve} ({distro_name} / {rpm_query}) -> Not in package errata; checking suse.com...")
-                    status_code, detail_msg = suse_tracker.check_distro(
-                        cve, distro_name, rpm_query
-                    )
-                    log(f"        -> {status_code}: {detail_msg}")
+                    res = suse_tracker.check_distro(cve, distro_name, rpm_query)
+                    log(f"        -> {res['code']}: {res['short']}")
                     table_rows.append([
-                        cve, distro_name, rpm_query, status_code,
+                        cve, distro_name, rpm_query, res["code"],
                         "N/A", "N/A", "N/A", "N/A", "N/A",
-                        detail_msg,
+                        res["short"],
                     ])
-                    if status_code in ("NOT AFFECTED", "NOT IN SUSE DB"):
+                    if res["code"] in ("NOT AFFECTED", "NOT IN SUSE DB"):
                         not_affected_cves.append(cve)
-                        not_affected_list.append((cve, distro_name, rpm_query, detail_msg))
+                        not_affected_list.append((cve, distro_name, rpm_query, res["short"]))
                     else:
                         missing_cves.append(cve)
-                        problems.append((cve, distro_name, rpm_query, status_code, detail_msg))
+                        problems.append((cve, distro_name, rpm_query, res["code"], res["detail_lines"]))
 
             overview[rpm_query][distro_name] = {
                 "status": "OK",
@@ -812,6 +934,7 @@ def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolve
             "Channel(s)",
             "Synopsis",
         ],
+        group_by_col=0,
     )
 
     print_unresolved_ghsas(unresolved_ghsas)
@@ -821,17 +944,19 @@ def run_rpm_mode(client, session, cve_list, rpm_queries, suse_tracker, unresolve
         print(" NOT AFFECTED / UNRELATED SUMMARY (via suse.com/security/cve)")
         print("=" * 75)
         for cve, distro, rpm, msg in not_affected_list:
-            print(f" [-] {cve} ({distro} / {rpm}): {msg}")
+            print(f" [-] {cve:<16} | {distro:<16} | {rpm} -> {msg}")
 
     print("\n" + "=" * 75)
     print(" MISSING / UNCOVERED SUMMARY")
     print("=" * 75)
     if problems:
-        for cve, distro, rpm, status, msg in problems:
+        for cve, distro, rpm, status, detail_lines in problems:
             if status == "PKG NOT FOUND":
-                print(f" [!] {cve}: '{rpm}' not found in {distro}")
+                print(f"\n [!] {cve} ({distro}) — '{rpm}' not found in channels")
             else:
-                print(f" [!] {cve}: not fixed by '{rpm}' in {distro} -> {msg}")
+                print(f"\n [!] {cve} ({distro} / {rpm}) — Missing in MLM")
+                for line in detail_lines:
+                    print(f"       {line}")
     else:
         print(" [+] Every applicable CVE is fixed or not affected in all distributions!")
 
