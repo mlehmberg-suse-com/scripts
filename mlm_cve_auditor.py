@@ -205,6 +205,14 @@ DISTRO_SUSE_PRODUCTS = {
     ],
 }
 
+# Status codes that represent resolved/non-vulnerable states (excluded from Action-Required Missing list)
+CLEAR_STATUS_CODES = {
+    "NOT AFFECTED",
+    "NOT IN SUSE DB",
+    "FIXED (POOL)",
+    "FIXED (ALREADY FIXED)",
+}
+
 
 def log(msg):
     """Prints progress lines immediately without output buffering."""
@@ -287,9 +295,7 @@ def normalize_criticality(raw_val, score_str="N/A"):
 # MLM Synced Channel Verification (with override support)
 # --------------------------------------------------------------------------- #
 def resolve_synced_channels(client, session, selected_distros):
-    """Queries MLM to verify which candidate channels in selected_distros exist and are synced.
-    Falls back to counting packages via listAllPackages if listSoftwareChannels reports 0.
-    If none appear synced, prompts the user to override and use the script's static channels."""
+    """Queries MLM to verify which candidate channels in selected_distros exist and are synced."""
     log("[+] Querying MLM to verify which configured channels are synced...")
 
     mlm_channels = {}
@@ -408,10 +414,10 @@ def resolve_ghsa_to_cves(ghsa_id):
 
 
 # --------------------------------------------------------------------------- #
-# SUSE Security CVE Web Scraper (stdlib only)
+# SUSE Security CVE Web Scraper (stdlib only, rowspan-aware)
 # --------------------------------------------------------------------------- #
 class _TableParser(HTMLParser):
-    """Extracts HTML tables as rows of cell text while tracking <th> headers."""
+    """Extracts HTML tables while expanding rowspan cells so every row retains its Product name."""
 
     def __init__(self):
         super().__init__()
@@ -419,15 +425,29 @@ class _TableParser(HTMLParser):
         self.in_row = False
         self.in_cell = False
         self.is_header_cell = False
+        self.cell_rowspan = 1
         self.tables = []
         self.current_table = []
         self.current_row = []
         self.current_cell = []
+        self.active_spans = {}  # col_idx -> (remaining_rows, text, is_th)
+
+    def _flush_spans_for_col(self, col_idx):
+        while col_idx in self.active_spans:
+            rem, txt, is_th = self.active_spans[col_idx]
+            self.current_row.append((txt, is_th))
+            if rem <= 1:
+                del self.active_spans[col_idx]
+            else:
+                self.active_spans[col_idx] = (rem - 1, txt, is_th)
+            col_idx += 1
+        return col_idx
 
     def handle_starttag(self, tag, attrs):
         if tag == "table":
             self.in_table = True
             self.current_table = []
+            self.active_spans = {}
         elif tag == "tr" and self.in_table:
             self.in_row = True
             self.current_row = []
@@ -435,15 +455,28 @@ class _TableParser(HTMLParser):
             self.in_cell = True
             self.is_header_cell = tag == "th"
             self.current_cell = []
+            attr_dict = dict(attrs)
+            try:
+                self.cell_rowspan = max(1, int(attr_dict.get("rowspan", 1)))
+            except ValueError:
+                self.cell_rowspan = 1
         elif self.in_cell:
             self.current_cell.append(" ")
 
     def handle_endtag(self, tag):
         if tag in ("td", "th") and self.in_cell:
+            col_idx = self._flush_spans_for_col(len(self.current_row))
             text = " ".join("".join(self.current_cell).split())
             self.current_row.append((text, self.is_header_cell))
+            if self.cell_rowspan > 1:
+                self.active_spans[col_idx] = (
+                    self.cell_rowspan - 1,
+                    text,
+                    self.is_header_cell,
+                )
             self.in_cell = False
         elif tag == "tr" and self.in_row:
+            self._flush_spans_for_col(len(self.current_row))
             if self.current_row:
                 self.current_table.append(self.current_row)
             self.in_row = False
@@ -451,6 +484,7 @@ class _TableParser(HTMLParser):
             if self.current_table:
                 self.tables.append(self.current_table)
             self.in_table = False
+            self.active_spans = {}
         elif self.in_cell:
             self.current_cell.append(" ")
 
@@ -524,7 +558,6 @@ class SuseCveTracker:
         )
         overall = overall_match.group(1).strip() if overall_match else ""
 
-        # Match SUSE's severity sentence: "This issue is currently rated as having important severity."
         sev_match = re.search(
             r"rated as having\s+(critical|important|high|moderate|medium|low|none)\s+severity",
             plain_text,
@@ -679,7 +712,14 @@ class SuseCveTracker:
         return data.get("criticality", "N/A"), data.get("suse_score", "N/A")
 
     def check_distro(self, cve, distro_name, rpm_query=None):
-        """Returns a structured dict describing SUSE's status, criticality, and score for a CVE + distro."""
+        """Evaluates SUSE's status for a CVE + distro and returns an explicit status code:
+        - NOT IN SUSE DB
+        - NOT AFFECTED
+        - FIXED (ALREADY FIXED)
+        - FIXED (POOL)
+        - MISSING (PATCH AVAILABLE)
+        - AFFECTED (NO FIX YET)
+        """
         data = self.fetch(cve)
         crit = data.get("criticality", "N/A")
         score = data.get("suse_score", "N/A")
@@ -733,9 +773,19 @@ class SuseCveTracker:
                     "short": msg,
                     "detail_lines": [msg],
                 }
+            # If overall state is Resolved and product isn't listed, product wasn't affected
+            if "resolved" in data["overall"].lower():
+                msg = f"Not affected / product not listed on suse.com ({data['overall']})"
+                return {
+                    "code": "NOT AFFECTED",
+                    "criticality": crit,
+                    "suse_score": score,
+                    "short": msg,
+                    "detail_lines": [msg],
+                }
             msg = f"No product match on suse.com for {distro_name}{overall_note}"
             return {
-                "code": "MISSING",
+                "code": "AFFECTED (NO FIX YET)",
                 "criticality": crit,
                 "suse_score": score,
                 "short": msg,
@@ -744,6 +794,7 @@ class SuseCveTracker:
 
         states_lower = {e["state"].lower() for e in matched_entries}
 
+        # 1. All matching packages are Not affected
         if states_lower == {"not affected"}:
             pkgs = compact_list(
                 [e["package"] for e in matched_entries], limit=5
@@ -761,6 +812,7 @@ class SuseCveTracker:
             e for e in matched_entries if e["state"].lower() != "not affected"
         ]
         active_states = sorted({e["state"] for e in actionable_entries})
+        active_states_lower = {s.lower() for s in active_states}
         active_pkgs = sorted(
             {e["package"] for e in actionable_entries if e["package"]}
         )
@@ -772,30 +824,65 @@ class SuseCveTracker:
         pkg_str = compact_list(active_pkgs, limit=6)
         adv_str = compact_list(advisories, limit=4)
 
-        if {s.lower() for s in active_states} == {"released"} and not advisories:
-            msg = f"Fixed in Pool / GA release ({pkg_str})"
+        # 2. Already fixed in base release / Pool (no post-GA patch needed)
+        if active_states_lower <= {"already fixed"}:
+            msg = f"Already fixed in base release ({pkg_str})"
             return {
-                "code": "RELEASED (POOL)",
+                "code": "FIXED (ALREADY FIXED)",
                 "criticality": crit,
                 "suse_score": score,
                 "short": msg,
                 "detail_lines": [msg],
             }
 
-        short_summary = f"SUSE State: {state_str} | Pkgs: {pkg_str}"
-        if advisories:
-            short_summary += f" | Patches: {adv_str}"
+        # SUSE lists GA/Pool fixes as 'Released' with "<Product> GA <pkg>" instead of a SUSE-SU ID
+        if "released" in active_states_lower and not advisories:
+            released_pkgs = compact_list(
+                [
+                    e["package"]
+                    for e in actionable_entries
+                    if e["state"].lower() in ("released", "already fixed")
+                    and e["package"]
+                ],
+                limit=6,
+            )
+            msg = f"Fixed in Pool / GA release ({released_pkgs or pkg_str})"
+            return {
+                "code": "FIXED (POOL)",
+                "criticality": crit,
+                "suse_score": score,
+                "short": msg,
+                "detail_lines": [msg],
+            }
 
+        # 3. Upstream patch exists on suse.com, but hasn't been synced/found in MLM channels
+        if advisories:
+            short_summary = (
+                f"Fix released upstream ({adv_str}) — not in MLM | Pkgs: {pkg_str}"
+            )
+            detail_lines = [
+                f"Criticality: {crit} | SUSE Score: {score}",
+                f"SUSE State : {state_str} (Patch exists upstream; sync/check MLM channels)",
+                f"Packages   : {pkg_str}",
+                f"Advisories : {adv_str}",
+            ]
+            return {
+                "code": "MISSING (PATCH AVAILABLE)",
+                "criticality": crit,
+                "suse_score": score,
+                "short": short_summary,
+                "detail_lines": detail_lines,
+            }
+
+        # 4. Affected / Pending / Investigating with no patch released yet
+        short_summary = f"Affected — no fix released yet (SUSE State: {state_str} | Pkgs: {pkg_str})"
         detail_lines = [
             f"Criticality: {crit} | SUSE Score: {score}",
-            f"SUSE State : {state_str}",
+            f"SUSE State : {state_str} (No patch released yet by SUSE)",
             f"Packages   : {pkg_str}",
         ]
-        if advisories:
-            detail_lines.append(f"Advisories : {adv_str}")
-
         return {
-            "code": "MISSING",
+            "code": "AFFECTED (NO FIX YET)",
             "criticality": crit,
             "suse_score": score,
             "short": short_summary,
@@ -1096,14 +1183,14 @@ def print_overview_table(overview, distros):
                             not_affected
                         )
                 else:
-                    cell = [f"[!] {ok_count}/{total} CLEAR ({len(missing)} MISSING)"]
+                    cell = [f"[!] {ok_count}/{total} CLEAR ({len(missing)} UNRESOLVED)"]
                     if fixed:
                         cell += ["Fixed:"] + wrap_items(fixed)
                     if not_affected:
                         cell += ["Not affected / Pool:"] + wrap_items(
                             not_affected
                         )
-                    cell += ["NOT fixed:"] + wrap_items(missing)
+                    cell += ["Affected / Missing:"] + wrap_items(missing)
             row.append(cell)
         body.append(row)
 
@@ -1202,8 +1289,8 @@ def run_channel_mode(
     csv_path,
 ):
     table_rows = []
-    missing_report = []
-    not_affected_report = []
+    action_needed_report = []
+    clear_report = []
     total_cves = len(cve_list)
 
     log(
@@ -1340,22 +1427,20 @@ def run_channel_mode(
                         "N/A",
                         res["short"],
                     ])
-                    if res["code"] in (
-                        "NOT AFFECTED",
-                        "NOT IN SUSE DB",
-                        "RELEASED (POOL)",
-                    ):
-                        not_affected_report.append((
+                    if res["code"] in CLEAR_STATUS_CODES:
+                        clear_report.append((
                             cve,
                             distro_name,
+                            res["code"],
                             res["criticality"],
                             res["suse_score"],
                             res["short"],
                         ))
                     else:
-                        missing_report.append((
+                        action_needed_report.append((
                             cve,
                             distro_name,
+                            res["code"],
                             res["criticality"],
                             res["suse_score"],
                             res["detail_lines"],
@@ -1391,29 +1476,29 @@ def run_channel_mode(
 
     print_unresolved_ghsas(unresolved_ghsas)
 
-    if not_affected_report:
+    if clear_report:
         print("\n" + "=" * 75)
-        print(" NOT AFFECTED / FIXED IN POOL SUMMARY (via suse.com/security/cve)")
+        print(" NOT AFFECTED / ALREADY FIXED IN POOL SUMMARY (via suse.com/security/cve)")
         print("=" * 75)
-        for cve, distro, crit, score, msg in not_affected_report:
+        for cve, distro, code, crit, score, msg in clear_report:
             print(
-                f" [-] {cve:<16} | {distro:<14} | {crit:<9} | {score:<12} | {msg}"
+                f" [-] {cve:<16} | {distro:<14} | {code:<21} | {crit:<9} | {score:<12} | {msg}"
             )
 
     print("\n" + "=" * 75)
-    print(" MISSING PATCH SUMMARY")
+    print(" AFFECTED / MISSING PATCH SUMMARY")
     print("=" * 75)
-    if missing_report:
-        for cve, distro, crit, score, detail_lines in missing_report:
+    if action_needed_report:
+        for cve, distro, code, crit, score, detail_lines in action_needed_report:
             print(
-                f"\n [!] {cve} ({distro}) — Patch Missing in MLM "
+                f"\n [!] {cve} ({distro}) — {code} "
                 f"[Criticality: {crit} | SUSE Score: {score}]"
             )
             for line in detail_lines:
                 print(f"       {line}")
     else:
         print(
-            " [+] All applicable CVEs have matching patches in all target distributions!"
+            " [+] All applicable CVEs are patched, already fixed, or not affected in all target distributions!"
         )
 
 
@@ -1646,16 +1731,13 @@ def run_rpm_mode(
                         "N/A",
                         res["short"],
                     ])
-                    if res["code"] in (
-                        "NOT AFFECTED",
-                        "NOT IN SUSE DB",
-                        "RELEASED (POOL)",
-                    ):
+                    if res["code"] in CLEAR_STATUS_CODES:
                         not_affected_cves.append(cve)
                         not_affected_list.append((
                             cve,
                             distro_name,
                             rpm_query,
+                            res["code"],
                             res["criticality"],
                             res["suse_score"],
                             res["short"],
@@ -1700,15 +1782,15 @@ def run_rpm_mode(
 
     if not_affected_list:
         print("\n" + "=" * 75)
-        print(" NOT AFFECTED / FIXED IN POOL SUMMARY (via suse.com/security/cve)")
+        print(" NOT AFFECTED / ALREADY FIXED IN POOL SUMMARY (via suse.com/security/cve)")
         print("=" * 75)
-        for cve, distro, rpm, crit, score, msg in not_affected_list:
+        for cve, distro, rpm, code, crit, score, msg in not_affected_list:
             print(
-                f" [-] {cve:<16} | {distro:<14} | {crit:<9} | {score:<12} | {rpm} -> {msg}"
+                f" [-] {cve:<16} | {distro:<14} | {code:<21} | {crit:<9} | {score:<12} | {rpm} -> {msg}"
             )
 
     print("\n" + "=" * 75)
-    print(" MISSING / UNCOVERED SUMMARY")
+    print(" AFFECTED / MISSING SUMMARY")
     print("=" * 75)
     if problems:
         for cve, distro, rpm, crit, score, status, detail_lines in problems:
@@ -1719,14 +1801,14 @@ def run_rpm_mode(
                 )
             else:
                 print(
-                    f"\n [!] {cve} ({distro} / {rpm}) — Missing in MLM "
+                    f"\n [!] {cve} ({distro} / {rpm}) — {status} "
                     f"[Criticality: {crit} | SUSE Score: {score}]"
                 )
                 for line in detail_lines:
                     print(f"       {line}")
     else:
         print(
-            " [+] Every applicable CVE is fixed or not affected in all distributions!"
+            " [+] Every applicable CVE is fixed, already fixed, or not affected in all distributions!"
         )
 
     print("\n" + "=" * 75)
@@ -1824,4 +1906,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-  
