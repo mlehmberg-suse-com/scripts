@@ -504,20 +504,20 @@ class SuseCveTracker:
             self.cache[cve] = result
             return result
 
-        # Strip HTML tags for clean metadata regex extraction
+ # Strip HTML tags for clean metadata regex extraction
         plain_text = " ".join(re.sub(r"<[^>]+>", " ", html).split())
 
         overall_match = re.search(
-            r"Overall state of this security issue:\s*([^\n]+?)(?:\s+SUSE CVSS|\s+NVD CVSS|\s+Description|\s+References|\s+Affected)",
+            r"Overall state of this security issue\s*:?\s*([^\n]+?)(?:\s+SUSE CVSS|\s+NVD CVSS|\s+SUSE Severity|\s+Description|\s+References|\s+Affected)",
             plain_text,
             re.IGNORECASE,
         )
         overall = overall_match.group(1).strip() if overall_match else ""
 
-        # Extract SUSE CVSS score (e.g., "SUSE CVSS: 7.5 (CVSS:3.1/AV:N/...)" or "SUSE CVSS v3: 7.5")
+        # Extract SUSE CVSS score (handles both table cells "SUSE CVSS 7.5 CVSS:3.1/..." and colon format)
         suse_score = "N/A"
         suse_cvss_match = re.search(
-            r"SUSE\s+CVSS(?:\s+v\d+(?:\.\d+)?)?\s*:\s*([0-9]+(?:\.[0-9]+)?(?:\s*\(CVSS:[^)]+\))?)",
+            r"SUSE\s+CVSS(?:\s+v\d+(?:\.\d+)?)?\s*:?\s*([0-9]+(?:\.[0-9]+)?(?:\s*\(?CVSS:[^\s)]+\)?)?)",
             plain_text,
             re.IGNORECASE,
         )
@@ -526,16 +526,16 @@ class SuseCveTracker:
         else:
             # Fallback to NVD CVSS if SUSE CVSS isn't explicitly listed
             nvd_cvss_match = re.search(
-                r"NVD\s+CVSS(?:\s+v\d+(?:\.\d+)?)?\s*:\s*([0-9]+(?:\.[0-9]+)?(?:\s*\(CVSS:[^)]+\))?)",
+                r"NVD\s+CVSS(?:\s+v\d+(?:\.\d+)?)?\s*:?\s*([0-9]+(?:\.[0-9]+)?(?:\s*\(?CVSS:[^\s)]+\)?)?)",
                 plain_text,
                 re.IGNORECASE,
             )
             if nvd_cvss_match:
                 suse_score = f"{nvd_cvss_match.group(1).strip()} (NVD)"
 
-        # Extract explicit SUSE Severity / Criticality rating if shown, else derive from score
+        # Extract explicit SUSE Severity / Impact rating (table cell or colon-delimited), else derive from score
         sev_match = re.search(
-            r"(?:SUSE\s+)?(?:Severity|Impact|Rating)\s*:\s*(Critical|Important|High|Moderate|Medium|Low|None)\b",
+            r"(?:SUSE\s+)?(?:Severity|Impact|Rating)\s*:?\s*(Critical|Important|High|Moderate|Medium|Low|None)\b",
             plain_text,
             re.IGNORECASE,
         )
@@ -1153,11 +1153,13 @@ def run_channel_mode(
                             if ch_label not in deduped_advisories[adv_name]["channels"]:
                                 deduped_advisories[adv_name]["channels"].append(ch_label)
 
-                if distro_found:
+               if distro_found:
                     advs = ", ".join(deduped_advisories.keys())
+                    first_adv = next(iter(deduped_advisories.values()))
                     log(
                         f"    -> [{distro_name}] PATCHED ({advs}) | "
-                        f"Criticality: {suse_crit} | SUSE Score: {suse_score}"
+                        f"Criticality: {first_adv['criticality']} | "
+                        f"SUSE Score: {first_adv['suse_score']}"
                     )
                     for adv_name, adv_info in deduped_advisories.items():
                         ch_str = ", ".join(adv_info["channels"])
