@@ -3,14 +3,14 @@
 SUSE Multi-Linux Manager (MLM) CVE Patch Query Tool
 Reads CVEs and GHSA IDs from 'cve.txt' (or prompts for a file), lets you select
 which distribution(s) from DISTRO_CHANNELS to audit (or 'all'), optionally verifies
-which channels are synced in MLM (with override to use the script's channel list
-directly), and audits CVEs against those channels including CVE Criticality and
-SUSE CVSS Score.
+which channels are synced in MLM, optionally skips SUSE CVSS score lookups for
+patched CVEs (for faster execution), and audits CVEs against those channels.
 Automatically saves the tabular audit results to /tmp/<filename>_<YYYYMMDD>.csv.
 
 Usage:
-  python3 mlm_cve_auditor.py                  # Interactive mode
-  python3 mlm_cve_auditor.py --skip-sync-check # Bypass MLM sync verification and use DISTRO_CHANNELS directly
+  python3 mlm_cve_auditor.py                   # Interactive mode
+  python3 mlm_cve_auditor.py --skip-sync-check # Bypass MLM sync verification
+  python3 mlm_cve_auditor.py --skip-score      # Skip suse.com CVSS score lookups on patched CVEs
 """
 
 import csv
@@ -34,8 +34,9 @@ SUSE_CVE_BASE_URL = "https://www.suse.com/security/cve"
 OSV_API_BASE_URL = "https://api.osv.dev/v1/vulns"
 OUTPUT_DIR = "/tmp"
 
-# Set to True by default if you never want to run the MLM sync pre-check
+# Default overrides (can also be passed via CLI flags or chosen at runtime)
 DEFAULT_SKIP_SYNC_CHECK = False
+DEFAULT_SKIP_SCORE = False
 
 # Distribution to Channel Mapping
 DISTRO_CHANNELS = {
@@ -306,7 +307,9 @@ def resolve_synced_channels(client, session, selected_distros):
                 if lbl:
                     mlm_channels[lbl] = {"packages": ch.get("packages")}
         except Exception as err:
-            log(f"[!] Warning: Could not list channels from MLM ({err}); using script channel list directly.")
+            log(
+                f"[!] Warning: Could not list channels from MLM ({err}); using script channel list directly."
+            )
             return dict(selected_distros)
 
     synced_distros = {}
@@ -323,7 +326,10 @@ def resolve_synced_channels(client, session, selected_distros):
             pkg_count = int(mlm_channels[ch_label]["packages"] or 0)
             if pkg_count == 0:
                 try:
-                    pkgs = client.channel.software.listAllPackages(session, ch_label) or []
+                    pkgs = (
+                        client.channel.software.listAllPackages(session, ch_label)
+                        or []
+                    )
                     pkg_count = len(pkgs)
                 except Exception:
                     pkg_count = 0
@@ -347,9 +353,13 @@ def resolve_synced_channels(client, session, selected_distros):
 
     if not synced_distros:
         log("\n[!] No synced channels were detected via MLM channel metadata.")
-        ans = input(
-            "Override and use the script's configured DISTRO_CHANNELS directly? [Y/n]: "
-        ).strip().lower()
+        ans = (
+            input(
+                "Override and use the script's configured DISTRO_CHANNELS directly? [Y/n]: "
+            )
+            .strip()
+            .lower()
+        )
         if ans in ("", "y", "yes"):
             log("[+] Override enabled: using configured DISTRO_CHANNELS directly.")
             return dict(selected_distros)
@@ -457,8 +467,9 @@ class SuseCveTracker:
         r"\bSUSE-(?:SU|RU|OU|SLE-[A-Za-z0-9_-]+)-\d{4}:\d+(?:-\d+)?|\bSUSE-SLE-[A-Za-z0-9_-]+-\d{4}-\d+"
     )
 
-    def __init__(self):
+    def __init__(self, skip_score_lookup=False):
         self.cache = {}
+        self.skip_score_lookup = skip_score_lookup
 
     def fetch(self, cve):
         cve = cve.upper()
@@ -504,46 +515,84 @@ class SuseCveTracker:
             self.cache[cve] = result
             return result
 
- # Strip HTML tags for clean metadata regex extraction
         plain_text = " ".join(re.sub(r"<[^>]+>", " ", html).split())
 
         overall_match = re.search(
-            r"Overall state of this security issue\s*:?\s*([^\n]+?)(?:\s+SUSE CVSS|\s+NVD CVSS|\s+SUSE Severity|\s+Description|\s+References|\s+Affected)",
+            r"Overall state of this security issue\s*:\s*([^.]+)",
             plain_text,
             re.IGNORECASE,
         )
         overall = overall_match.group(1).strip() if overall_match else ""
 
-        # Extract SUSE CVSS score (handles both table cells "SUSE CVSS 7.5 CVSS:3.1/..." and colon format)
-        suse_score = "N/A"
-        suse_cvss_match = re.search(
-            r"SUSE\s+CVSS(?:\s+v\d+(?:\.\d+)?)?\s*:?\s*([0-9]+(?:\.[0-9]+)?(?:\s*\(?CVSS:[^\s)]+\)?)?)",
+        # Match SUSE's severity sentence: "This issue is currently rated as having important severity."
+        sev_match = re.search(
+            r"rated as having\s+(critical|important|high|moderate|medium|low|none)\s+severity",
             plain_text,
             re.IGNORECASE,
         )
-        if suse_cvss_match:
-            suse_score = suse_cvss_match.group(1).strip()
-        else:
-            # Fallback to NVD CVSS if SUSE CVSS isn't explicitly listed
-            nvd_cvss_match = re.search(
-                r"NVD\s+CVSS(?:\s+v\d+(?:\.\d+)?)?\s*:?\s*([0-9]+(?:\.[0-9]+)?(?:\s*\(?CVSS:[^\s)]+\)?)?)",
+        if not sev_match:
+            sev_match = re.search(
+                r"(?:SUSE\s+)?(?:Severity|Impact|Rating)\s*:?\s*(Critical|Important|High|Moderate|Medium|Low|None)\b",
                 plain_text,
                 re.IGNORECASE,
             )
-            if nvd_cvss_match:
-                suse_score = f"{nvd_cvss_match.group(1).strip()} (NVD)"
-
-        # Extract explicit SUSE Severity / Impact rating (table cell or colon-delimited), else derive from score
-        sev_match = re.search(
-            r"(?:SUSE\s+)?(?:Severity|Impact|Rating)\s*:?\s*(Critical|Important|High|Moderate|Medium|Low|None)\b",
-            plain_text,
-            re.IGNORECASE,
-        )
         raw_sev = sev_match.group(1) if sev_match else ""
-        criticality = normalize_criticality(raw_sev, suse_score)
 
         parser = _TableParser()
         parser.feed(html)
+
+        # Extract Base Score & Vector from the CVSS table (prefers 'SUSE' column, falls back to 'NVD' / 'CNA')
+        suse_score = "N/A"
+        for table in parser.tables:
+            if not table:
+                continue
+            header_cells = [txt.strip() for txt, _ in table[0]]
+            header_lower = [h.lower() for h in header_cells]
+            if not any("cvss detail" in h or "base score" in h for h in header_lower):
+                continue
+
+            target_col = None
+            source_tag = ""
+            for i, h in enumerate(header_lower):
+                if h == "suse":
+                    target_col = i
+                    source_tag = ""
+                    break
+            if target_col is None:
+                for i, h in enumerate(header_lower):
+                    if "national vulnerability database" in h or h == "nvd":
+                        target_col = i
+                        source_tag = " (NVD)"
+                        break
+            if target_col is None:
+                for i, h in enumerate(header_lower):
+                    if "cna" in h and i > 0:
+                        target_col = i
+                        source_tag = " (CNA)"
+                        break
+
+            if target_col is not None:
+                base_score_val = ""
+                vector_val = ""
+                for row in table[1:]:
+                    cells = [txt.strip() for txt, _ in row]
+                    if len(cells) <= target_col:
+                        continue
+                    metric = cells[0].lower()
+                    val = cells[target_col]
+                    if "base score" in metric and val and val != "-":
+                        base_score_val = val
+                    elif "vector" in metric and val and val != "-":
+                        vector_val = val
+                if base_score_val:
+                    suse_score = (
+                        f"{base_score_val} ({vector_val}){source_tag}"
+                        if vector_val
+                        else f"{base_score_val}{source_tag}"
+                    )
+                    break
+
+        criticality = normalize_criticality(raw_sev, suse_score)
 
         entries = []
         for table in parser.tables:
@@ -551,6 +600,8 @@ class SuseCveTracker:
             start_idx = 0
             if table and any(is_th for _, is_th in table[0]):
                 headers = [txt.lower() for txt, _ in table[0]]
+                if any("cvss detail" in h for h in headers):
+                    continue
                 for i, h in enumerate(headers):
                     if "product" in h:
                         col_map["product"] = i
@@ -567,10 +618,26 @@ class SuseCveTracker:
                 if len(cells) < 3:
                     continue
 
-                prod = cells[col_map["product"]] if col_map["product"] < len(cells) else ""
-                pkg_raw = cells[col_map["package"]] if col_map["package"] < len(cells) else ""
-                state_raw = cells[col_map["state"]] if col_map["state"] < len(cells) else ""
-                patch_raw = cells[col_map["patch"]] if col_map["patch"] < len(cells) else ""
+                prod = (
+                    cells[col_map["product"]]
+                    if col_map["product"] < len(cells)
+                    else ""
+                )
+                pkg_raw = (
+                    cells[col_map["package"]]
+                    if col_map["package"] < len(cells)
+                    else ""
+                )
+                state_raw = (
+                    cells[col_map["state"]]
+                    if col_map["state"] < len(cells)
+                    else ""
+                )
+                patch_raw = (
+                    cells[col_map["patch"]]
+                    if col_map["patch"] < len(cells)
+                    else ""
+                )
 
                 if prod.lower() == "product" and pkg_raw.lower() == "package":
                     continue
@@ -605,7 +672,9 @@ class SuseCveTracker:
         return result
 
     def get_score_and_criticality(self, cve):
-        """Returns (criticality, suse_score) for a CVE from suse.com (cached)."""
+        """Returns (criticality, suse_score) if score lookup is enabled, else ('N/A', 'N/A')."""
+        if self.skip_score_lookup:
+            return "N/A", "N/A"
         data = self.fetch(cve)
         return data.get("criticality", "N/A"), data.get("suse_score", "N/A")
 
@@ -625,7 +694,8 @@ class SuseCveTracker:
             }
 
         product_patterns = [
-            p.lower() for p in DISTRO_SUSE_PRODUCTS.get(distro_name, [distro_name])
+            p.lower()
+            for p in DISTRO_SUSE_PRODUCTS.get(distro_name, [distro_name])
         ]
 
         pkg_prefix = None
@@ -651,7 +721,9 @@ class SuseCveTracker:
                 break
 
         if not matched_entries:
-            overall_note = f" (Overall: {data['overall']})" if data["overall"] else ""
+            overall_note = (
+                f" (Overall: {data['overall']})" if data["overall"] else ""
+            )
             if rpm_query:
                 msg = f"Not affected / '{rpm_query}' not listed for {distro_name}{overall_note}"
                 return {
@@ -673,7 +745,9 @@ class SuseCveTracker:
         states_lower = {e["state"].lower() for e in matched_entries}
 
         if states_lower == {"not affected"}:
-            pkgs = compact_list([e["package"] for e in matched_entries], limit=5)
+            pkgs = compact_list(
+                [e["package"] for e in matched_entries], limit=5
+            )
             msg = f"Not affected ({pkgs})"
             return {
                 "code": "NOT AFFECTED",
@@ -687,10 +761,12 @@ class SuseCveTracker:
             e for e in matched_entries if e["state"].lower() != "not affected"
         ]
         active_states = sorted({e["state"] for e in actionable_entries})
-        active_pkgs = sorted({e["package"] for e in actionable_entries if e["package"]})
-        advisories = sorted({
-            adv for e in actionable_entries for adv in e["advisories"]
-        })
+        active_pkgs = sorted(
+            {e["package"] for e in actionable_entries if e["package"]}
+        )
+        advisories = sorted(
+            {adv for e in actionable_entries for adv in e["advisories"]}
+        )
 
         state_str = ", ".join(active_states)
         pkg_str = compact_list(active_pkgs, limit=6)
@@ -761,11 +837,15 @@ def load_cves():
     )
 
     unique_cves = list(dict.fromkeys([c.upper() for c in raw_cves]))
-    unique_ghsas = list(dict.fromkeys([f"GHSA-{g[5:].lower()}" for g in raw_ghsas]))
+    unique_ghsas = list(
+        dict.fromkeys([f"GHSA-{g[5:].lower()}" for g in raw_ghsas])
+    )
 
     unresolved_ghsas = []
     if unique_ghsas:
-        log(f"[+] Found {len(unique_ghsas)} GHSA identifier(s); resolving to CVEs via OSV...")
+        log(
+            f"[+] Found {len(unique_ghsas)} GHSA identifier(s); resolving to CVEs via OSV..."
+        )
         for ghsa in unique_ghsas:
             mapped_cves = resolve_ghsa_to_cves(ghsa)
             if mapped_cves:
@@ -774,11 +854,15 @@ def load_cves():
                     if c not in unique_cves:
                         unique_cves.append(c)
             else:
-                log(f"    [!] {ghsa} has no mapped CVE ID (malware/ecosystem-only advisory).")
+                log(
+                    f"    [!] {ghsa} has no mapped CVE ID (malware/ecosystem-only advisory)."
+                )
                 unresolved_ghsas.append(ghsa)
 
     if not unique_cves and not unresolved_ghsas:
-        log(f"[-] Error: No valid CVEs or GHSA IDs found in '{filename}'. Check file format.")
+        log(
+            f"[-] Error: No valid CVEs or GHSA IDs found in '{filename}'. Check file format."
+        )
         sys.exit(1)
 
     log(f"[+] Total unique CVE(s) queued for audit: {len(unique_cves)}")
@@ -796,7 +880,9 @@ def prompt_distributions():
         print(f"  {idx}. {name} ({ch_count} configured channel(s))")
 
     while True:
-        raw = input("\nEnter number(s) or name(s) comma-separated [default = all]: ").strip()
+        raw = input(
+            "\nEnter number(s) or name(s) comma-separated [default = all]: "
+        ).strip()
 
         if not raw or raw.lower() in ("0", "all", "*"):
             return dict(DISTRO_CHANNELS)
@@ -855,16 +941,46 @@ def prompt_distributions():
 def prompt_sync_check_override(cli_skip):
     """Determines whether to verify synced channels in MLM or use DISTRO_CHANNELS directly."""
     if cli_skip or DEFAULT_SKIP_SYNC_CHECK:
-        log("[+] Sync check override active: using script's DISTRO_CHANNELS directly.")
+        log(
+            "[+] Sync check override active: using script's DISTRO_CHANNELS directly."
+        )
         return True
 
-    raw = input(
-        "\nVerify synced channels in MLM first? [Y = check MLM / n = use script channels directly]: "
-    ).strip().lower()
+    raw = (
+        input(
+            "\nVerify synced channels in MLM first? [Y = check MLM / n = use script channels directly]: "
+        )
+        .strip()
+        .lower()
+    )
     if raw in ("n", "no", "skip", "override"):
-        log("[+] Override selected: using script's DISTRO_CHANNELS directly without MLM sync check.")
+        log(
+            "[+] Override selected: using script's DISTRO_CHANNELS directly without MLM sync check."
+        )
         return True
     return False
+
+
+def prompt_skip_score_lookup(cli_skip_score):
+    """Determines whether to skip fetching SUSE CVSS scores on suse.com for patched CVEs."""
+    if cli_skip_score or DEFAULT_SKIP_SCORE:
+        log(
+            "[+] Fast mode active: skipping suse.com CVE score lookups for patched CVEs."
+        )
+        return True
+
+    raw = (
+        input(
+            "\nFetch SUSE CVSS scores from suse.com for patched CVEs? [y = fetch scores / N = skip for speed]: "
+        )
+        .strip()
+        .lower()
+    )
+    if raw in ("y", "yes"):
+        return False
+
+    log("[+] Skipping suse.com CVE score lookups for patched CVEs (faster mode).")
+    return True
 
 
 def prompt_rpms():
@@ -934,7 +1050,10 @@ def print_table(rows, headers, max_col_width=55, group_by_col=0):
         for line_idx in range(height):
             print(
                 row_format.format(
-                    *[c[line_idx] if line_idx < len(c) else "" for c in cell_lines_list]
+                    *[
+                        c[line_idx] if line_idx < len(c) else ""
+                        for c in cell_lines_list
+                    ]
                 )
             )
     print(separator)
@@ -973,13 +1092,17 @@ def print_overview_table(overview, distros):
                     if fixed:
                         cell += ["Fixed:"] + wrap_items(fixed)
                     if not_affected:
-                        cell += ["Not affected / Pool:"] + wrap_items(not_affected)
+                        cell += ["Not affected / Pool:"] + wrap_items(
+                            not_affected
+                        )
                 else:
                     cell = [f"[!] {ok_count}/{total} CLEAR ({len(missing)} MISSING)"]
                     if fixed:
                         cell += ["Fixed:"] + wrap_items(fixed)
                     if not_affected:
-                        cell += ["Not affected / Pool:"] + wrap_items(not_affected)
+                        cell += ["Not affected / Pool:"] + wrap_items(
+                            not_affected
+                        )
                     cell += ["NOT fixed:"] + wrap_items(missing)
             row.append(cell)
         body.append(row)
@@ -1010,7 +1133,9 @@ def print_unresolved_ghsas(unresolved_ghsas):
     print(" UNMAPPED GHSA ADVISORIES (NO CVE ASSIGNED)")
     print("=" * 75)
     for ghsa in unresolved_ghsas:
-        print(f" [-] {ghsa}: No CVE alias assigned (typically upstream malware/ecosystem-only)")
+        print(
+            f" [-] {ghsa}: No CVE alias assigned (typically upstream malware/ecosystem-only)"
+        )
 
 
 def extract_errata_meta(details, errata):
@@ -1068,18 +1193,25 @@ def extract_errata_meta(details, errata):
 # Mode 1: channel-based CVE check (no RPM specified)
 # --------------------------------------------------------------------------- #
 def run_channel_mode(
-    client, session, cve_list, active_distros, suse_tracker, unresolved_ghsas, csv_path
+    client,
+    session,
+    cve_list,
+    active_distros,
+    suse_tracker,
+    unresolved_ghsas,
+    csv_path,
 ):
     table_rows = []
     missing_report = []
     not_affected_report = []
     total_cves = len(cve_list)
 
-    log(f"\n[+] Querying MLM for {total_cves} CVE(s) across distribution channels...\n")
+    log(
+        f"\n[+] Querying MLM for {total_cves} CVE(s) across distribution channels...\n"
+    )
 
     for idx, cve in enumerate(cve_list, start=1):
         log(f"[{idx}/{total_cves}] Checking {cve} in MLM errata...")
-        # Fetch SUSE score & criticality so every CVE has consistent SUSE scoring
         suse_crit, suse_score = suse_tracker.get_score_and_criticality(cve)
 
         try:
@@ -1087,7 +1219,9 @@ def run_channel_mode(
             found_by_channel = {}
 
             if errata_list:
-                log(f"    -> Found {len(errata_list)} advisory/advisories in MLM; resolving channels & details...")
+                log(
+                    f"    -> Found {len(errata_list)} advisory/advisories in MLM; resolving channels & details..."
+                )
                 for errata in errata_list:
                     advisory_name = errata.get(
                         "advisory_name", errata.get("advisory", "Unknown")
@@ -1102,14 +1236,19 @@ def run_channel_mode(
 
                     details = None
                     try:
-                        details = client.errata.getDetails(session, advisory_name)
+                        details = client.errata.getDetails(
+                            session, advisory_name
+                        )
                     except Exception:
                         details = None
 
                     meta = extract_errata_meta(details, errata)
-                    # Prefer SUSE's official CVE criticality & score, falling back to MLM advisory fields
-                    final_crit = suse_crit if suse_crit != "N/A" else meta["criticality"]
-                    final_score = suse_score if suse_score != "N/A" else meta["score"]
+                    final_crit = (
+                        suse_crit if suse_crit != "N/A" else meta["criticality"]
+                    )
+                    final_score = (
+                        suse_score if suse_score != "N/A" else meta["score"]
+                    )
 
                     for ch in channels:
                         label = ch.get("label")
@@ -1124,7 +1263,9 @@ def run_channel_mode(
                             meta["synopsis"],
                         ))
             else:
-                log("    -> No errata found in MLM; will verify status on suse.com...")
+                log(
+                    "    -> No errata found in MLM; will verify status on suse.com..."
+                )
 
             for distro_name, channel_list in active_distros.items():
                 distro_found = False
@@ -1150,10 +1291,15 @@ def run_channel_mode(
                                     "synopsis": syn,
                                     "channels": [],
                                 }
-                            if ch_label not in deduped_advisories[adv_name]["channels"]:
-                                deduped_advisories[adv_name]["channels"].append(ch_label)
+                            if (
+                                ch_label
+                                not in deduped_advisories[adv_name]["channels"]
+                            ):
+                                deduped_advisories[adv_name]["channels"].append(
+                                    ch_label
+                                )
 
-               if distro_found:
+                if distro_found:
                     advs = ", ".join(deduped_advisories.keys())
                     first_adv = next(iter(deduped_advisories.values()))
                     log(
@@ -1175,7 +1321,9 @@ def run_channel_mode(
                             adv_info["synopsis"],
                         ])
                 else:
-                    log(f"    -> [{distro_name}] Not in target MLM channels; checking suse.com CVE database...")
+                    log(
+                        f"    -> [{distro_name}] Not in target MLM channels; checking suse.com CVE database..."
+                    )
                     res = suse_tracker.check_distro(cve, distro_name)
                     log(
                         f"    -> [{distro_name}] {res['code']} | "
@@ -1192,19 +1340,39 @@ def run_channel_mode(
                         "N/A",
                         res["short"],
                     ])
-                    if res["code"] in ("NOT AFFECTED", "NOT IN SUSE DB", "RELEASED (POOL)"):
-                        not_affected_report.append(
-                            (cve, distro_name, res["criticality"], res["suse_score"], res["short"])
-                        )
+                    if res["code"] in (
+                        "NOT AFFECTED",
+                        "NOT IN SUSE DB",
+                        "RELEASED (POOL)",
+                    ):
+                        not_affected_report.append((
+                            cve,
+                            distro_name,
+                            res["criticality"],
+                            res["suse_score"],
+                            res["short"],
+                        ))
                     else:
-                        missing_report.append(
-                            (cve, distro_name, res["criticality"], res["suse_score"], res["detail_lines"])
-                        )
+                        missing_report.append((
+                            cve,
+                            distro_name,
+                            res["criticality"],
+                            res["suse_score"],
+                            res["detail_lines"],
+                        ))
 
         except Exception as err:
             log(f"    -> [!] Error checking {cve}: {err}")
             table_rows.append([
-                cve, "ALL", suse_crit, suse_score, "ERROR", "N/A", "N/A", "N/A", str(err)
+                cve,
+                "ALL",
+                suse_crit,
+                suse_score,
+                "ERROR",
+                "N/A",
+                "N/A",
+                "N/A",
+                str(err),
             ])
 
     headers = [
@@ -1228,7 +1396,9 @@ def run_channel_mode(
         print(" NOT AFFECTED / FIXED IN POOL SUMMARY (via suse.com/security/cve)")
         print("=" * 75)
         for cve, distro, crit, score, msg in not_affected_report:
-            print(f" [-] {cve:<16} | {distro:<14} | {crit:<9} | {score:<12} | {msg}")
+            print(
+                f" [-] {cve:<16} | {distro:<14} | {crit:<9} | {score:<12} | {msg}"
+            )
 
     print("\n" + "=" * 75)
     print(" MISSING PATCH SUMMARY")
@@ -1242,7 +1412,9 @@ def run_channel_mode(
             for line in detail_lines:
                 print(f"       {line}")
     else:
-        print(" [+] All applicable CVEs have matching patches in all target distributions!")
+        print(
+            " [+] All applicable CVEs have matching patches in all target distributions!"
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -1280,13 +1452,19 @@ def run_rpm_mode(
             matched = {}
             for ch_label in channel_list:
                 if ch_label not in channel_pkg_cache:
-                    log(f"    -> Loading package index for channel '{ch_label}'...")
+                    log(
+                        f"    -> Loading package index for channel '{ch_label}'..."
+                    )
                     try:
                         channel_pkg_cache[ch_label] = (
-                            client.channel.software.listAllPackages(session, ch_label)
+                            client.channel.software.listAllPackages(
+                                session, ch_label
+                            )
                         )
                     except Exception as err:
-                        log(f"    [!] Could not list packages in '{ch_label}': {err}")
+                        log(
+                            f"    [!] Could not list packages in '{ch_label}': {err}"
+                        )
                         channel_pkg_cache[ch_label] = []
 
                 for pkg in channel_pkg_cache[ch_label]:
@@ -1300,17 +1478,37 @@ def run_rpm_mode(
                         matched[pid]["channels"].append(ch_label)
 
             if not matched:
-                log(f"    -> [{distro_name}] No package matching '{rpm_query}' found.")
+                log(
+                    f"    -> [{distro_name}] No package matching '{rpm_query}' found."
+                )
                 for cve in cve_list:
-                    suse_crit, suse_score = suse_tracker.get_score_and_criticality(cve)
+                    suse_crit, suse_score = (
+                        suse_tracker.get_score_and_criticality(cve)
+                    )
                     msg = f"No package matching '{rpm_query}'"
                     table_rows.append([
-                        cve, distro_name, rpm_query, suse_crit, suse_score,
-                        "PKG NOT FOUND", "N/A", "N/A", "N/A", "N/A", "N/A", msg,
+                        cve,
+                        distro_name,
+                        rpm_query,
+                        suse_crit,
+                        suse_score,
+                        "PKG NOT FOUND",
+                        "N/A",
+                        "N/A",
+                        "N/A",
+                        "N/A",
+                        "N/A",
+                        msg,
                     ])
-                    problems.append(
-                        (cve, distro_name, rpm_query, suse_crit, suse_score, "PKG NOT FOUND", [msg])
-                    )
+                    problems.append((
+                        cve,
+                        distro_name,
+                        rpm_query,
+                        suse_crit,
+                        suse_score,
+                        "PKG NOT FOUND",
+                        [msg],
+                    ))
                 overview[rpm_query][distro_name] = {
                     "status": "PKG NOT FOUND",
                     "fixed": [],
@@ -1319,13 +1517,16 @@ def run_rpm_mode(
                 }
                 continue
 
-            log(f"    -> [{distro_name}] Found {len(matched)} matching package build(s); indexing providing errata...")
+            log(
+                f"    -> [{distro_name}] Found {len(matched)} matching package build(s); indexing providing errata..."
+            )
             coverage = {}
             for pid, pinfo in matched.items():
                 if pid not in errata_cache:
                     try:
                         errata_cache[pid] = (
-                            client.packages.listProvidingErrata(session, pid) or []
+                            client.packages.listProvidingErrata(session, pid)
+                            or []
                         )
                     except Exception:
                         errata_cache[pid] = []
@@ -1344,13 +1545,15 @@ def run_rpm_mode(
 
                     if advisory not in errata_details_cache:
                         try:
-                            errata_details_cache[advisory] = client.errata.getDetails(
-                                session, advisory
+                            errata_details_cache[advisory] = (
+                                client.errata.getDetails(session, advisory)
                             )
                         except Exception:
                             errata_details_cache[advisory] = None
 
-                    meta = extract_errata_meta(errata_details_cache[advisory], errata)
+                    meta = extract_errata_meta(
+                        errata_details_cache[advisory], errata
+                    )
 
                     for cve in cve_cache[advisory]:
                         key = (pinfo["nvr"], advisory)
@@ -1374,45 +1577,100 @@ def run_rpm_mode(
             missing_cves = []
 
             for idx, cve in enumerate(cve_list, start=1):
-                suse_crit, suse_score = suse_tracker.get_score_and_criticality(cve)
+                suse_crit, suse_score = suse_tracker.get_score_and_criticality(
+                    cve
+                )
                 if cve in coverage:
-                    advs = ", ".join(sorted({adv for _, adv in coverage[cve].keys()}))
+                    advs = ", ".join(
+                        sorted({adv for _, adv in coverage[cve].keys()})
+                    )
+                    first_info = next(iter(coverage[cve].values()))
+                    disp_crit = (
+                        suse_crit
+                        if suse_crit != "N/A"
+                        else first_info["criticality"]
+                    )
+                    disp_score = (
+                        suse_score
+                        if suse_score != "N/A"
+                        else first_info["score"]
+                    )
                     log(
                         f"    [{idx}/{total_cves}] {cve} ({distro_name} / {rpm_query}) -> "
-                        f"FIXED ({advs}) | Criticality: {suse_crit} | SUSE Score: {suse_score}"
+                        f"FIXED ({advs}) | Criticality: {disp_crit} | SUSE Score: {disp_score}"
                     )
                     fixed_cves.append(cve)
                     for (nvr, advisory), info in sorted(coverage[cve].items()):
-                        final_crit = suse_crit if suse_crit != "N/A" else info["criticality"]
-                        final_score = suse_score if suse_score != "N/A" else info["score"]
+                        final_crit = (
+                            suse_crit
+                            if suse_crit != "N/A"
+                            else info["criticality"]
+                        )
+                        final_score = (
+                            suse_score if suse_score != "N/A" else info["score"]
+                        )
                         table_rows.append([
-                            cve, distro_name, rpm_query, final_crit, final_score,
-                            "FIXED", nvr, advisory,
-                            info["issue_date"], info["release_date"],
-                            ", ".join(info["channels"]), info["synopsis"],
+                            cve,
+                            distro_name,
+                            rpm_query,
+                            final_crit,
+                            final_score,
+                            "FIXED",
+                            nvr,
+                            advisory,
+                            info["issue_date"],
+                            info["release_date"],
+                            ", ".join(info["channels"]),
+                            info["synopsis"],
                         ])
                 else:
-                    log(f"    [{idx}/{total_cves}] {cve} ({distro_name} / {rpm_query}) -> Not in package errata; checking suse.com...")
+                    log(
+                        f"    [{idx}/{total_cves}] {cve} ({distro_name} / {rpm_query}) -> Not in package errata; checking suse.com..."
+                    )
                     res = suse_tracker.check_distro(cve, distro_name, rpm_query)
                     log(
                         f"        -> {res['code']} | Criticality: {res['criticality']} | "
                         f"SUSE Score: {res['suse_score']}"
                     )
                     table_rows.append([
-                        cve, distro_name, rpm_query, res["criticality"], res["suse_score"],
-                        res["code"], "N/A", "N/A", "N/A", "N/A", "N/A",
+                        cve,
+                        distro_name,
+                        rpm_query,
+                        res["criticality"],
+                        res["suse_score"],
+                        res["code"],
+                        "N/A",
+                        "N/A",
+                        "N/A",
+                        "N/A",
+                        "N/A",
                         res["short"],
                     ])
-                    if res["code"] in ("NOT AFFECTED", "NOT IN SUSE DB", "RELEASED (POOL)"):
+                    if res["code"] in (
+                        "NOT AFFECTED",
+                        "NOT IN SUSE DB",
+                        "RELEASED (POOL)",
+                    ):
                         not_affected_cves.append(cve)
-                        not_affected_list.append(
-                            (cve, distro_name, rpm_query, res["criticality"], res["suse_score"], res["short"])
-                        )
+                        not_affected_list.append((
+                            cve,
+                            distro_name,
+                            rpm_query,
+                            res["criticality"],
+                            res["suse_score"],
+                            res["short"],
+                        ))
                     else:
                         missing_cves.append(cve)
-                        problems.append(
-                            (cve, distro_name, rpm_query, res["criticality"], res["suse_score"], res["code"], res["detail_lines"])
-                        )
+                        problems.append((
+                            cve,
+                            distro_name,
+                            rpm_query,
+                            res["criticality"],
+                            res["suse_score"],
+                            res["code"],
+                            res["detail_lines"],
+                        ))
 
             overview[rpm_query][distro_name] = {
                 "status": "OK",
@@ -1445,7 +1703,9 @@ def run_rpm_mode(
         print(" NOT AFFECTED / FIXED IN POOL SUMMARY (via suse.com/security/cve)")
         print("=" * 75)
         for cve, distro, rpm, crit, score, msg in not_affected_list:
-            print(f" [-] {cve:<16} | {distro:<14} | {crit:<9} | {score:<12} | {rpm} -> {msg}")
+            print(
+                f" [-] {cve:<16} | {distro:<14} | {crit:<9} | {score:<12} | {rpm} -> {msg}"
+            )
 
     print("\n" + "=" * 75)
     print(" MISSING / UNCOVERED SUMMARY")
@@ -1465,7 +1725,9 @@ def run_rpm_mode(
                 for line in detail_lines:
                     print(f"       {line}")
     else:
-        print(" [+] Every applicable CVE is fixed or not affected in all distributions!")
+        print(
+            " [+] Every applicable CVE is fixed or not affected in all distributions!"
+        )
 
     print("\n" + "=" * 75)
     print(" OVERVIEW: WHAT IS FIXED WHERE (RPM x DISTRIBUTION)")
@@ -1479,6 +1741,10 @@ def run_rpm_mode(
 def main():
     cli_skip_sync = any(
         arg in ("--skip-sync-check", "--no-sync-check", "--use-script-channels")
+        for arg in sys.argv[1:]
+    )
+    cli_skip_score = any(
+        arg in ("--skip-score", "--no-score", "--fast")
         for arg in sys.argv[1:]
     )
 
@@ -1495,6 +1761,7 @@ def main():
     log(f"[+] Selected distribution(s): {', '.join(selected_distros.keys())}")
 
     skip_sync_check = prompt_sync_check_override(cli_skip_sync)
+    skip_score_lookup = prompt_skip_score_lookup(cli_skip_score)
 
     rpm_queries = prompt_rpms()
     if rpm_queries:
@@ -1515,13 +1782,15 @@ def main():
         log(f"[-] Authentication failed: {e}")
         sys.exit(1)
 
-    suse_tracker = SuseCveTracker()
+    suse_tracker = SuseCveTracker(skip_score_lookup=skip_score_lookup)
 
     try:
         if skip_sync_check:
             active_distros = dict(selected_distros)
         else:
-            active_distros = resolve_synced_channels(client, session, selected_distros)
+            active_distros = resolve_synced_channels(
+                client, session, selected_distros
+            )
 
         if rpm_queries:
             run_rpm_mode(
@@ -1555,3 +1824,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+  
