@@ -2,17 +2,14 @@
 """
 SUSE Multi-Linux Manager (MLM) CVE Patch Query Tool
 Reads CVEs and GHSA IDs from 'cve.txt' (or prompts for a file), lets you select
-which predefined distribution(s) to audit (or 'all'), and asks for optional RPM(s).
+which distribution(s) from DISTRO_CHANNELS to audit (or 'all'), optionally verifies
+which channels are synced in MLM (with override to use the script's channel list
+directly), and audits CVEs against those channels.
 Automatically saves the tabular audit results to /tmp/<filename>_<YYYYMMDD>.csv.
 
-- GHSA-xxxx-xxxx-xxxx entries -> automatically resolved to CVE ID(s) via api.osv.dev
-- RPM(s) entered  -> checks whether the matching packages carry an erratum that
-                       fixes each CVE, per selected distribution
-                       (FIXED / RELEASED (POOL) / NOT AFFECTED / MISSING / PKG NOT FOUND).
-- RPM left blank  -> channel mode: groups target channels per selected distribution,
-                       deduplicates entries, and reports missing CVE patches with
-                       Issue & Release Dates (checking suse.com/security/cve for
-                       Not Affected / Pool Released status).
+Usage:
+  python3 mlm_cve_auditor.py                  # Interactive mode
+  python3 mlm_cve_auditor.py --skip-sync-check # Bypass MLM sync verification and use DISTRO_CHANNELS directly
 """
 
 import csv
@@ -36,34 +33,117 @@ SUSE_CVE_BASE_URL = "https://www.suse.com/security/cve"
 OSV_API_BASE_URL = "https://api.osv.dev/v1/vulns"
 OUTPUT_DIR = "/tmp"
 
-# Distribution to Channel Mapping (static list used directly without querying MLM repo tree)
+# Set to True by default if you never want to run the MLM sync pre-check
+DEFAULT_SKIP_SYNC_CHECK = False
+
+# Distribution to Channel Mapping
 DISTRO_CHANNELS = {
     "SLES4SAP15 SP7": [
+        "sle-module-basesystem15-sp7-pool-x86_64-sap",
+        "sle-module-containers15-sp7-pool-x86_64-sap",
         "managertools-sle15-updates-x86_64-sap-sp7",
         "sle-module-containers15-sp7-updates-x86_64-sap",
         "sle-module-public-cloud15-sp7-updates-x86_64-sap",
+        "sle-module-public-cloud15-sp7-pool-x86_64-sap",
+        "sle-module-devtools15-sp7-updates-x86_64-sap",
+        "sle-module-devtools15-sp7-pool-x86_64-sap",
         "sle-module-desktop-applications15-sp7-updates-x86_64-sap",
         "sle-module-python3-15-sp7-updates-x86_64-sap",
+        "sle-module-python3-15-sp7-pool-x86_64-sap",
         "sle-module-server-applications15-sp7-updates-x86_64-sap",
+        "sle-module-systems-management-15-sp7-pool-x86_64-sap",
+        "sle-module-systems-management-15-sp7-updates-x86_64-sap",
         "sle-module-web-scripting15-sp7-updates-x86_64-sap",
         "sle-module-basesystem15-sp7-updates-x86_64-sap",
     ],
+    "SLES4SAP15 SP6": [
+        "sle-module-basesystem15-sp6-pool-x86_64-sap",
+        "sle-module-containers15-sp6-pool-x86_64-sap",
+        "managertools-sle15-updates-x86_64-sap-sp6",
+        "sle-module-containers15-sp6-updates-x86_64-sap",
+        "sle-module-public-cloud15-sp6-updates-x86_64-sap",
+        "sle-module-public-cloud15-sp6-pool-x86_64-sap",
+        "sle-module-devtools15-sp6-updates-x86_64-sap",
+        "sle-module-devtools15-sp6-pool-x86_64-sap",
+        "sle-module-desktop-applications15-sp6-updates-x86_64-sap",
+        "sle-module-python3-15-sp6-updates-x86_64-sap",
+        "sle-module-python3-15-sp6-pool-x86_64-sap",
+        "sle-module-server-applications15-sp6-updates-x86_64-sap",
+        "sle-module-systems-management-15-sp6-pool-x86_64-sap",
+        "sle-module-systems-management-15-sp6-updates-x86_64-sap",
+        "sle-module-web-scripting15-sp6-updates-x86_64-sap",
+        "sle-module-basesystem15-sp6-updates-x86_64-sap",
+    ],
     "SLES4SAP15 SP5": [
+        "sle-module-basesystem15-sp5-pool-x86_64-sap",
+        "sle-module-containers15-sp5-pool-x86_64-sap",
         "managertools-sle15-updates-x86_64-sap-sp5",
         "sle-module-containers15-sp5-updates-x86_64-sap",
         "sle-module-public-cloud15-sp5-updates-x86_64-sap",
+        "sle-module-public-cloud15-sp5-pool-x86_64-sap",
+        "sle-module-devtools15-sp5-updates-x86_64-sap",
+        "sle-module-devtools15-sp5-pool-x86_64-sap",
         "sle-module-desktop-applications15-sp5-updates-x86_64-sap",
         "sle-module-python3-15-sp5-updates-x86_64-sap",
+        "sle-module-python3-15-sp5-pool-x86_64-sap",
         "sle-module-server-applications15-sp5-updates-x86_64-sap",
+        "sle-module-systems-management-15-sp5-pool-x86_64-sap",
+        "sle-module-systems-management-15-sp5-updates-x86_64-sap",
         "sle-module-web-scripting15-sp5-updates-x86_64-sap",
         "sle-module-basesystem15-sp5-updates-x86_64-sap",
     ],
     "SLES 15 SP7": [
+        "sle-module-basesystem15-sp7-pool-x86_64",
+        "sle-module-containers15-sp7-pool-x86_64",
         "managertools-sle15-updates-x86_64-sp7",
+        "sle-module-containers15-sp7-updates-x86_64",
+        "sle-module-public-cloud15-sp7-updates-x86_64",
+        "sle-module-public-cloud15-sp7-pool-x86_64",
+        "sle-module-devtools15-sp7-updates-x86_64",
+        "sle-module-devtools15-sp7-pool-x86_64",
+        "sle-module-desktop-applications15-sp7-updates-x86_64",
+        "sle-module-python3-15-sp7-updates-x86_64",
+        "sle-module-python3-15-sp7-pool-x86_64",
+        "sle-module-server-applications15-sp7-updates-x86_64",
+        "sle-module-systems-management-15-sp7-pool-x86_64",
+        "sle-module-systems-management-15-sp7-updates-x86_64",
+        "sle-module-web-scripting15-sp7-updates-x86_64",
         "sle-module-basesystem15-sp7-updates-x86_64",
     ],
+    "SLES 15 SP6": [
+        "sle-module-basesystem15-sp6-pool-x86_64",
+        "sle-module-containers15-sp6-pool-x86_64",
+        "managertools-sle15-updates-x86_64-sp6",
+        "sle-module-containers15-sp6-updates-x86_64",
+        "sle-module-public-cloud15-sp6-updates-x86_64",
+        "sle-module-public-cloud15-sp6-pool-x86_64",
+        "sle-module-devtools15-sp6-updates-x86_64",
+        "sle-module-devtools15-sp6-pool-x86_64",
+        "sle-module-desktop-applications15-sp6-updates-x86_64",
+        "sle-module-python3-15-sp6-updates-x86_64",
+        "sle-module-python3-15-sp6-pool-x86_64",
+        "sle-module-server-applications15-sp6-updates-x86_64",
+        "sle-module-systems-management-15-sp6-pool-x86_64",
+        "sle-module-systems-management-15-sp6-updates-x86_64",
+        "sle-module-web-scripting15-sp6-updates-x86_64",
+        "sle-module-basesystem15-sp6-updates-x86_64",
+    ],
     "SLES 15 SP5": [
+        "sle-module-basesystem15-sp5-pool-x86_64",
+        "sle-module-containers15-sp5-pool-x86_64",
         "managertools-sle15-updates-x86_64-sp5",
+        "sle-module-containers15-sp5-updates-x86_64",
+        "sle-module-public-cloud15-sp5-updates-x86_64",
+        "sle-module-public-cloud15-sp5-pool-x86_64",
+        "sle-module-devtools15-sp5-updates-x86_64",
+        "sle-module-devtools15-sp5-pool-x86_64",
+        "sle-module-desktop-applications15-sp5-updates-x86_64",
+        "sle-module-python3-15-sp5-updates-x86_64",
+        "sle-module-python3-15-sp5-pool-x86_64",
+        "sle-module-server-applications15-sp5-updates-x86_64",
+        "sle-module-systems-management-15-sp5-pool-x86_64",
+        "sle-module-systems-management-15-sp5-updates-x86_64",
+        "sle-module-web-scripting15-sp5-updates-x86_64",
         "sle-module-basesystem15-sp5-updates-x86_64",
     ],
     "MLS 7 / RES 7": [
@@ -85,11 +165,14 @@ DISTRO_CHANNELS = {
 }
 
 # Maps DISTRO_CHANNELS keys to product substrings on https://www.suse.com/security/cve/<CVE>.html
-# Ordered from most specific to general so exact product rows take precedence.
 DISTRO_SUSE_PRODUCTS = {
     "SLES4SAP15 SP7": [
         "SUSE Linux Enterprise Server for SAP Applications 15 SP7",
         "SUSE Linux Enterprise Server 15 SP7",
+    ],
+    "SLES4SAP15 SP6": [
+        "SUSE Linux Enterprise Server for SAP Applications 15 SP6",
+        "SUSE Linux Enterprise Server 15 SP6",
     ],
     "SLES4SAP15 SP5": [
         "SUSE Linux Enterprise Server for SAP Applications 15 SP5",
@@ -97,6 +180,9 @@ DISTRO_SUSE_PRODUCTS = {
     ],
     "SLES 15 SP7": [
         "SUSE Linux Enterprise Server 15 SP7",
+    ],
+    "SLES 15 SP6": [
+        "SUSE Linux Enterprise Server 15 SP6",
     ],
     "SLES 15 SP5": [
         "SUSE Linux Enterprise Server 15 SP5",
@@ -157,6 +243,84 @@ def export_csv(csv_path, headers, rows):
         log(f"[+] CSV report saved to: {csv_path}")
     except Exception as e:
         log(f"[-] Failed to write CSV report to '{csv_path}': {e}")
+
+
+# --------------------------------------------------------------------------- #
+# MLM Synced Channel Verification (with override support)
+# --------------------------------------------------------------------------- #
+def resolve_synced_channels(client, session, selected_distros):
+    """Queries MLM to verify which candidate channels in selected_distros exist and are synced.
+    Falls back to counting packages via listAllPackages if listSoftwareChannels reports 0.
+    If none appear synced, prompts the user to override and use the script's static channels."""
+    log("[+] Querying MLM to verify which configured channels are synced...")
+
+    mlm_channels = {}  # label -> {"packages": int | None}
+    try:
+        raw = client.channel.listSoftwareChannels(session) or []
+        for ch in raw:
+            lbl = ch.get("label")
+            if lbl:
+                mlm_channels[lbl] = {"packages": ch.get("packages")}
+    except Exception:
+        try:
+            raw = client.channel.listAllChannels(session) or []
+            for ch in raw:
+                lbl = ch.get("label")
+                if lbl:
+                    mlm_channels[lbl] = {"packages": ch.get("packages")}
+        except Exception as err:
+            log(f"[!] Warning: Could not list channels from MLM ({err}); using script channel list directly.")
+            return dict(selected_distros)
+
+    synced_distros = {}
+
+    for distro_name, candidate_channels in selected_distros.items():
+        synced_for_distro = []
+        skipped_details = []
+
+        for ch_label in candidate_channels:
+            if ch_label not in mlm_channels:
+                skipped_details.append(f"{ch_label} (not present on MLM)")
+                continue
+
+            pkg_count = int(mlm_channels[ch_label]["packages"] or 0)
+            # MLM APIs often omit/zero the 'packages' summary field; verify via listAllPackages
+            if pkg_count == 0:
+                try:
+                    pkgs = client.channel.software.listAllPackages(session, ch_label) or []
+                    pkg_count = len(pkgs)
+                except Exception:
+                    pkg_count = 0
+                mlm_channels[ch_label]["packages"] = pkg_count
+
+            if pkg_count > 0:
+                synced_for_distro.append((ch_label, pkg_count))
+            else:
+                skipped_details.append(f"{ch_label} (0 packages / unsynced)")
+
+        log(f"\n    * {distro_name}:")
+        if synced_for_distro:
+            for ch_label, count in synced_for_distro:
+                log(f"        [SYNCED]  {ch_label} ({count:,} pkgs)")
+            synced_distros[distro_name] = [ch for ch, _ in synced_for_distro]
+        else:
+            log("        [NONE]    No synced channels detected for this distribution.")
+
+        for skipped in skipped_details:
+            log(f"        [SKIPPED] {skipped}")
+
+    if not synced_distros:
+        log("\n[!] No synced channels were detected via MLM channel metadata.")
+        ans = input(
+            "Override and use the script's configured DISTRO_CHANNELS directly? [Y/n]: "
+        ).strip().lower()
+        if ans in ("", "y", "yes"):
+            log("[+] Override enabled: using configured DISTRO_CHANNELS directly.")
+            return dict(selected_distros)
+        log("[-] Exiting without running audit.")
+        sys.exit(1)
+
+    return synced_distros
 
 
 # --------------------------------------------------------------------------- #
@@ -380,13 +544,11 @@ class SuseCveTracker:
         if rpm_query:
             pkg_prefix = re.split(r"-\d", rpm_query, maxsplit=1)[0].lower()
 
-        # Match product patterns in priority order (e.g., SAP product before generic SLES)
         matched_entries = []
         for pat in product_patterns:
             tier_matches = []
             for entry in data["entries"]:
                 prod_l = entry["product"].lower()
-                # Skip LTSS rows unless the pattern itself asks for LTSS
                 if "ltss" in prod_l and "ltss" not in pat:
                     continue
                 if pat not in prod_l:
@@ -428,8 +590,6 @@ class SuseCveTracker:
         pkg_str = compact_list(active_pkgs, limit=6)
         adv_str = compact_list(advisories, limit=4)
 
-        # If every actionable row is 'Released' with no separate post-GA patch advisory,
-        # the fix shipped in the base Pool / GA release media.
         if {s.lower() for s in active_states} == {"released"} and not advisories:
             msg = f"Fixed in Pool / GA release ({pkg_str})"
             return {
@@ -522,7 +682,7 @@ def prompt_distributions():
     print("  0. All distributions (default)")
     for idx, name in enumerate(distro_names, start=1):
         ch_count = len(DISTRO_CHANNELS[name])
-        print(f"  {idx}. {name} ({ch_count} channel(s))")
+        print(f"  {idx}. {name} ({ch_count} configured channel(s))")
 
     while True:
         raw = input("\nEnter number(s) or name(s) comma-separated [default = all]: ").strip()
@@ -579,6 +739,21 @@ def prompt_distributions():
 
         if selected:
             return selected
+
+
+def prompt_sync_check_override(cli_skip):
+    """Determines whether to verify synced channels in MLM or use DISTRO_CHANNELS directly."""
+    if cli_skip or DEFAULT_SKIP_SYNC_CHECK:
+        log("[+] Sync check override active: using script's DISTRO_CHANNELS directly.")
+        return True
+
+    raw = input(
+        "\nVerify synced channels in MLM first? [Y = check MLM / n = use script channels directly]: "
+    ).strip().lower()
+    if raw in ("n", "no", "skip", "override"):
+        log("[+] Override selected: using script's DISTRO_CHANNELS directly without MLM sync check.")
+        return True
+    return False
 
 
 def prompt_rpms():
@@ -738,7 +913,7 @@ def run_channel_mode(
     not_affected_report = []
     total_cves = len(cve_list)
 
-    log(f"\n[+] Querying MLM for {total_cves} CVE(s) and analyzing distribution status...\n")
+    log(f"\n[+] Querying MLM for {total_cves} CVE(s) across distribution channels...\n")
 
     for idx, cve in enumerate(cve_list, start=1):
         log(f"[{idx}/{total_cves}] Checking {cve} in MLM errata...")
@@ -833,7 +1008,7 @@ def run_channel_mode(
                             adv_info["synopsis"],
                         ])
                 else:
-                    log(f"    -> [{distro_name}] Not in MLM channels; checking suse.com CVE database...")
+                    log(f"    -> [{distro_name}] Not in target MLM channels; checking suse.com CVE database...")
                     res = suse_tracker.check_distro(cve, distro_name)
                     log(f"    -> [{distro_name}] {res['code']}: {res['short']}")
                     table_rows.append([
@@ -910,7 +1085,7 @@ def run_rpm_mode(
     cve_cache = {}
     total_cves = len(cve_list)
 
-    log("\n[+] Querying MLM and analyzing RPM coverage...\n")
+    log("\n[+] Querying MLM and analyzing RPM coverage across channels...\n")
 
     for rpm_query in rpm_queries:
         needle = rpm_query.lower()
@@ -1086,6 +1261,11 @@ def run_rpm_mode(
 # Entry point
 # --------------------------------------------------------------------------- #
 def main():
+    cli_skip_sync = any(
+        arg in ("--skip-sync-check", "--no-sync-check", "--use-script-channels")
+        for arg in sys.argv[1:]
+    )
+
     cve_list, unresolved_ghsas, input_filename = load_cves()
     csv_path = build_csv_path(input_filename)
     log(f"[+] Default CSV output path: {csv_path}")
@@ -1095,8 +1275,10 @@ def main():
         log("\n[-] No CVEs to check against MLM.")
         sys.exit(0)
 
-    active_distros = prompt_distributions()
-    log(f"[+] Target distribution(s): {', '.join(active_distros.keys())}")
+    selected_distros = prompt_distributions()
+    log(f"[+] Selected distribution(s): {', '.join(selected_distros.keys())}")
+
+    skip_sync_check = prompt_sync_check_override(cli_skip_sync)
 
     rpm_queries = prompt_rpms()
     if rpm_queries:
@@ -1120,6 +1302,11 @@ def main():
     suse_tracker = SuseCveTracker()
 
     try:
+        if skip_sync_check:
+            active_distros = dict(selected_distros)
+        else:
+            active_distros = resolve_synced_channels(client, session, selected_distros)
+
         if rpm_queries:
             run_rpm_mode(
                 client,
