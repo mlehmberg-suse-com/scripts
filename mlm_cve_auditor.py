@@ -5,7 +5,8 @@ Reads CVEs and GHSA IDs from 'cve.txt' (or prompts for a file), lets you select
 which distribution(s) from DISTRO_CHANNELS to audit (or 'all'), optionally verifies
 which channels are synced in MLM, optionally skips SUSE CVSS score lookups for
 patched CVEs (for faster execution), and audits CVEs against those channels.
-Automatically saves the tabular audit results to /tmp/<filename>_<YYYYMMDD>.csv.
+Automatically saves the tabular audit results to /tmp/<filename>_<YYYYMMDD>.csv
+using UTF-8-SIG encoding for clean Excel display.
 
 Usage:
   python3 mlm_cve_auditor.py                   # Interactive mode
@@ -238,10 +239,10 @@ def build_csv_path(input_filename):
 
 
 def export_csv(csv_path, headers, rows):
-    """Writes tabular audit results to a CSV file."""
+    """Writes tabular audit results to a UTF-8-SIG CSV file (renders cleanly in Excel)."""
     try:
         os.makedirs(os.path.dirname(csv_path), exist_ok=True)
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
             writer.writerow(headers)
             for row in rows:
@@ -500,10 +501,20 @@ class SuseCveTracker:
     ADVISORY_RE = re.compile(
         r"\bSUSE-(?:SU|RU|OU|SLE-[A-Za-z0-9_-]+)-\d{4}:\d+(?:-\d+)?|\bSUSE-SLE-[A-Za-z0-9_-]+-\d{4}-\d+"
     )
+    GA_PATCH_RE = re.compile(
+        r"(SUSE\s+Linux\s+Enterprise[^\n()]*?\bGA\s+[A-Za-z0-9_.+-]+)",
+        re.IGNORECASE,
+    )
 
     def __init__(self, skip_score_lookup=False):
         self.cache = {}
         self.skip_score_lookup = skip_score_lookup
+
+    @staticmethod
+    def _is_not_affected_state(state_str):
+        """Returns True for 'Not affected' and qualified variants like 'Not affected (vulnerable code not present)'."""
+        s = state_str.strip().lower()
+        return s == "not affected" or s.startswith("not affected")
 
     def fetch(self, cve):
         cve = cve.upper()
@@ -675,12 +686,17 @@ class SuseCveTracker:
                 if prod.lower() == "product" and pkg_raw.lower() == "package":
                     continue
 
-                advisories = self.ADVISORY_RE.findall(f"{state_raw} {patch_raw}")
+                combined_patch_text = f"{state_raw} {patch_raw}"
+                advisories = self.ADVISORY_RE.findall(combined_patch_text)
+                ga_patches = self.GA_PATCH_RE.findall(combined_patch_text)
+
                 clean_state = re.split(
                     r"\bPatchnames\s*:", state_raw, flags=re.IGNORECASE
                 )[0].strip()
                 if not clean_state:
-                    clean_state = "Released" if advisories else "Affected"
+                    clean_state = (
+                        "Released" if (advisories or ga_patches) else "Affected"
+                    )
 
                 base_pkg = re.split(
                     r"\s*(?:>=|<=|=|<|>)\s*", pkg_raw, maxsplit=1
@@ -692,6 +708,7 @@ class SuseCveTracker:
                     "package_full": pkg_raw,
                     "state": clean_state,
                     "advisories": advisories,
+                    "ga_patches": ga_patches,
                 })
 
         result = {
@@ -773,7 +790,6 @@ class SuseCveTracker:
                     "short": msg,
                     "detail_lines": [msg],
                 }
-            # If overall state is Resolved and product isn't listed, product wasn't affected
             if "resolved" in data["overall"].lower():
                 msg = f"Not affected / product not listed on suse.com ({data['overall']})"
                 return {
@@ -792,14 +808,14 @@ class SuseCveTracker:
                 "detail_lines": [msg],
             }
 
-        states_lower = {e["state"].lower() for e in matched_entries}
-
-        # 1. All matching packages are Not affected
-        if states_lower == {"not affected"}:
+        # 1. All matching rows are 'Not affected' (including 'Not affected (vulnerable code not present)')
+        if all(self._is_not_affected_state(e["state"]) for e in matched_entries):
             pkgs = compact_list(
-                [e["package"] for e in matched_entries], limit=5
+                [e["package"] for e in matched_entries if e["package"]],
+                limit=5,
             )
-            msg = f"Not affected ({pkgs})"
+            states_desc = ", ".join(sorted({e["state"] for e in matched_entries}))
+            msg = f"{states_desc} ({pkgs})" if pkgs != "None" else states_desc
             return {
                 "code": "NOT AFFECTED",
                 "criticality": crit,
@@ -809,7 +825,9 @@ class SuseCveTracker:
             }
 
         actionable_entries = [
-            e for e in matched_entries if e["state"].lower() != "not affected"
+            e
+            for e in matched_entries
+            if not self._is_not_affected_state(e["state"])
         ]
         active_states = sorted({e["state"] for e in actionable_entries})
         active_states_lower = {s.lower() for s in active_states}
@@ -819,12 +837,15 @@ class SuseCveTracker:
         advisories = sorted(
             {adv for e in actionable_entries for adv in e["advisories"]}
         )
+        ga_patches = sorted(
+            {gp for e in actionable_entries for gp in e.get("ga_patches", [])}
+        )
 
         state_str = ", ".join(active_states)
         pkg_str = compact_list(active_pkgs, limit=6)
         adv_str = compact_list(advisories, limit=4)
 
-        # 2. Already fixed in base release / Pool (no post-GA patch needed)
+        # 2. Already fixed in base release / GA Pool media
         if active_states_lower <= {"already fixed"}:
             msg = f"Already fixed in base release ({pkg_str})"
             return {
@@ -835,7 +856,19 @@ class SuseCveTracker:
                 "detail_lines": [msg],
             }
 
-        # SUSE lists GA/Pool fixes as 'Released' with "<Product> GA <pkg>" instead of a SUSE-SU ID
+        # SUSE lists GA/Pool fixes either as 'Released' without SUSE-SU IDs, or with
+        # 'Patchnames: SUSE Linux Enterprise ... GA <pkg-nvr>'
+        if ga_patches and not advisories:
+            ga_str = compact_list(ga_patches, limit=3)
+            msg = f"Fixed in Pool / GA release ({ga_str})"
+            return {
+                "code": "FIXED (POOL)",
+                "criticality": crit,
+                "suse_score": score,
+                "short": msg,
+                "detail_lines": [msg],
+            }
+
         if "released" in active_states_lower and not advisories:
             released_pkgs = compact_list(
                 [
@@ -858,7 +891,7 @@ class SuseCveTracker:
         # 3. Upstream patch exists on suse.com, but hasn't been synced/found in MLM channels
         if advisories:
             short_summary = (
-                f"Fix released upstream ({adv_str}) — not in MLM | Pkgs: {pkg_str}"
+                f"Fix released upstream ({adv_str}) - not in MLM | Pkgs: {pkg_str}"
             )
             detail_lines = [
                 f"Criticality: {crit} | SUSE Score: {score}",
@@ -875,7 +908,7 @@ class SuseCveTracker:
             }
 
         # 4. Affected / Pending / Investigating with no patch released yet
-        short_summary = f"Affected — no fix released yet (SUSE State: {state_str} | Pkgs: {pkg_str})"
+        short_summary = f"Affected - no fix released yet (SUSE State: {state_str} | Pkgs: {pkg_str})"
         detail_lines = [
             f"Criticality: {crit} | SUSE Score: {score}",
             f"SUSE State : {state_str} (No patch released yet by SUSE)",
@@ -1491,7 +1524,7 @@ def run_channel_mode(
     if action_needed_report:
         for cve, distro, code, crit, score, detail_lines in action_needed_report:
             print(
-                f"\n [!] {cve} ({distro}) — {code} "
+                f"\n [!] {cve} ({distro}) - {code} "
                 f"[Criticality: {crit} | SUSE Score: {score}]"
             )
             for line in detail_lines:
@@ -1796,12 +1829,12 @@ def run_rpm_mode(
         for cve, distro, rpm, crit, score, status, detail_lines in problems:
             if status == "PKG NOT FOUND":
                 print(
-                    f"\n [!] {cve} ({distro}) — '{rpm}' not found in channels "
+                    f"\n [!] {cve} ({distro}) - '{rpm}' not found in channels "
                     f"[Criticality: {crit} | SUSE Score: {score}]"
                 )
             else:
                 print(
-                    f"\n [!] {cve} ({distro} / {rpm}) — {status} "
+                    f"\n [!] {cve} ({distro} / {rpm}) - {status} "
                     f"[Criticality: {crit} | SUSE Score: {score}]"
                 )
                 for line in detail_lines:
